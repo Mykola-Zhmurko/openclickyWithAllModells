@@ -3,12 +3,44 @@ import OCComputerUseCore
 import SwiftUI
 
 @MainActor
-final class OpenClickySettingsWindowManager {
+final class OpenClickySettingsWindowManager: NSObject {
     private var window: NSWindow?
     private var hostingView: NSHostingView<OpenClickySettingsView>?
     private var glassBackdrop: OpenClickyLiquidGlassBackdropView?
     private let windowSize = NSSize(width: 1120, height: 760)
     private let minimumWindowSize = NSSize(width: 1040, height: 660)
+
+    /// The Settings window only floats at the in-app dialog level while OpenClicky
+    /// is the active app. Once another app is active, `.normal` lets that app's
+    /// windows cover Settings instead of Settings hovering above every application.
+    private func updateWindowLevelForAppActivity() {
+        guard let window else { return }
+        if NSApp.isActive {
+            OpenClickyWindowLevels.applyPanelDialogLevel(to: window)
+        } else {
+            window.level = .normal
+        }
+    }
+
+    private func startObservingAppActivity() {
+        let center = NotificationCenter.default
+        center.addObserver(
+            self,
+            selector: #selector(handleAppActivityChange),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleAppActivityChange),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleAppActivityChange() {
+        updateWindowLevelForAppActivity()
+    }
 
     func show(companionManager: CompanionManager) {
         let targetScreen = NSScreen.openClickyActiveInteractionScreen()
@@ -30,9 +62,9 @@ final class OpenClickySettingsWindowManager {
     }
 
     private func bringSettingsWindowToFront(_ settingsWindow: NSWindow, shouldCenter: Bool, targetScreen: NSScreen?) {
-        // The main OpenClicky panel uses `.statusBar`, so Settings must sit one
-        // level above it instead of the default floating level.
-        OpenClickyWindowLevels.applyPanelDialogLevel(to: settingsWindow)
+        // Keep Settings above OpenClicky's own panels while the app is active, and
+        // drop it to `.normal` while another app is in front.
+        updateWindowLevelForAppActivity()
         settingsWindow.collectionBehavior.insert(.moveToActiveSpace)
         settingsWindow.collectionBehavior.insert(.fullScreenAuxiliary)
         ensureSettingsWindowFitsContent(settingsWindow, shouldCenter: shouldCenter, targetScreen: targetScreen)
@@ -96,7 +128,6 @@ final class OpenClickySettingsWindowManager {
         settingsWindow.isOpaque = false
         settingsWindow.backgroundColor = .clear
         settingsWindow.hasShadow = true
-        OpenClickyWindowLevels.applyPanelDialogLevel(to: settingsWindow)
         settingsWindow.collectionBehavior.insert(.moveToActiveSpace)
         settingsWindow.collectionBehavior.insert(.fullScreenAuxiliary)
         center(settingsWindow, on: targetScreen)
@@ -129,6 +160,8 @@ final class OpenClickySettingsWindowManager {
         glassBackdrop = backdrop
 
         window = settingsWindow
+        startObservingAppActivity()
+        updateWindowLevelForAppActivity()
     }
 }
 
