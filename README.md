@@ -1,6 +1,6 @@
 # Klick
 
-Klick is a native macOS menu-bar AI assistant by [Mykola Zhmurko](https://github.com/Mykola-Zhmurko), built on [OpenClicky](https://github.com/jasonkneen/openclicky) by [Jason Kneen](https://github.com/jasonkneen) and inspired by the original Clicky by Farza.
+Klick is a native macOS menu-bar AI assistant by [Mykola Zhmurko](https://github.com/Mykola-Zhmurko), built on [OpenClicky](https://github.com/jasonkneen/openclicky) by [Jason Kneen](https://github.com/jasonkneen) and inspired by the original [Clicky](https://github.com/farzaa/clicky) by Farza.
 
 Press a key, ask out loud or type, and Klick helps right where you are: it sees your screen, explains what is on it, points at the right button, and can run longer tasks as an agent.
 
