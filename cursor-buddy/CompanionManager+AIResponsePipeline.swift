@@ -163,12 +163,13 @@ extension CompanionManager {
                     let rect = circleHandoff.selection.captureRect
                     labeledImages.append((
                         data: circleHandoff.imageData,
-                        label: "circled region crop (primary focus; \(Int(rect.width))x\(Int(rect.height)) pt) — user freehand-selected this area while speaking"
+                        label: "selected region (primary focus; \(Int(rect.width))x\(Int(rect.height)) pt) - the user outlined this area"
                     ))
                 }
+                let screenLabelPrefix = circleHandoff != nil ? "background: " : ""
                 labeledImages.append(contentsOf: screenCaptures.map { capture in
                     let dimensionInfo = " (image dimensions: \(capture.screenshotWidthInPixels)x\(capture.screenshotHeightInPixels) pixels)"
-                    return (data: capture.imageData, label: capture.label + dimensionInfo)
+                    return (data: capture.imageData, label: screenLabelPrefix + capture.label + dimensionInfo)
                 })
                 if let cameraFrame {
                     labeledImages.append((data: cameraFrame.data, label: cameraFrame.label))
@@ -178,10 +179,22 @@ extension CompanionManager {
                 if labeledImages.isEmpty {
                     userPromptForClaude = "\(transcript)\n\nNo screenshot is available. Answer from the transcript only and use [POINT:none]."
                 } else if let circleHandoff {
-                    let note = circleHandoff.selection.ambientSummary.isEmpty
-                        ? "The user circled a screen region while speaking. The first image is the cropped circled area; following images show broader screen context."
-                        : "The user circled a screen region while speaking. The first image is the cropped circled area; following images show broader screen context.\n\(circleHandoff.selection.ambientSummary)"
-                    userPromptForClaude = "\(transcript)\n\n\(note)"
+                    let selection = circleHandoff.selection
+                    let comment = selection.comment.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let ambientSummary = selection.ambientSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var promptLines: [String] = [transcript]
+                    if !comment.isEmpty, comment != transcript.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        promptLines.append(comment)
+                    }
+                    promptLines.append(
+                        "Focus: the user outlined a region on screen and the question is about that region. The first image is that region - read it first and base the answer on it. The following images show the rest of the screen as background only; use them only when the answer needs the surrounding context."
+                    )
+                    if !ambientSummary.isEmpty {
+                        promptLines.append("Screen context: \(ambientSummary)")
+                    }
+                    userPromptForClaude = promptLines.joined(separator: "\n")
+                } else if !screenCaptures.isEmpty {
+                    userPromptForClaude = "\(transcript)\nNo region is outlined, so the question refers to the whole screen."
                 } else {
                     userPromptForClaude = transcript
                 }
