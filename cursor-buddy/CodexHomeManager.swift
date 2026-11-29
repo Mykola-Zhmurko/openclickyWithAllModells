@@ -36,9 +36,11 @@ final class CodexHomeManager {
         fileManager: FileManager = .default,
         applicationSupportDirectory: URL? = nil,
         workerBaseURL: URL = ClickyCodexBackend.configuredWorkerBaseURL(),
-        model: String = OpenClickyModelCatalog.codexActionsModel(
-            withID: UserDefaults.standard.string(forKey: "clickyCodexModel") ?? OpenClickyModelCatalog.defaultCodexActionsModelID
-        ).id,
+        model: String = ClickyCodexBackend.resolvedModelID(
+            for: OpenClickyModelCatalog.codexActionsModel(
+                withID: UserDefaults.standard.string(forKey: "clickyCodexModel") ?? OpenClickyModelCatalog.defaultCodexActionsModelID
+            ).id
+        ),
         reasoningEffort: String = UserDefaults.standard.string(forKey: "clickyCodexReasoningEffort") ?? "medium"
     ) {
         self.fileManager = fileManager
@@ -173,8 +175,12 @@ final class CodexHomeManager {
         let cuaDriverCommand = AppBundleConfiguration.mcpComputerUseEnabled()
             ? AppBundleConfiguration.mcpCuaDriverCommand()
             : nil
+        let resolvedModel = ClickyCodexBackend.resolvedModelID(
+            for: model,
+            workerBaseURL: workerBaseURL
+        )
         let config = ClickyCodexConfigTemplate(
-            model: model,
+            model: resolvedModel,
             reasoningEffort: reasoningEffort,
             workerBaseURL: workerBaseURL,
             modelInstructionsFileName: modelInstructionsFileName,

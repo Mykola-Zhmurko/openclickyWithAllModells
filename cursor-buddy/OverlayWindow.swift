@@ -134,28 +134,40 @@ nonisolated enum AgentParkingPosition: String, CaseIterable, Identifiable {
     }
 }
 
-class OverlayWindow: NSWindow {
+final class OverlayWindow: NSPanel {
+    static let overlayCollectionBehavior: NSWindow.CollectionBehavior = [
+        .canJoinAllSpaces,
+        .stationary,
+        .fullScreenAuxiliary,
+        .ignoresCycle
+    ]
+
     init(screen: NSScreen) {
-        // Create window covering entire screen
+        // Create non-activating floating panel covering the entire screen so the
+        // companion cursor stays visible above every app, including full-screen Spaces.
         super.init(
             contentRect: screen.frame,
-            styleMask: .borderless,
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
 
-        // Make window transparent and click-through. A content-view `hitTest`
-        // returning nil does NOT pass clicks to the app behind, so the window
+        self.isFloatingPanel = true
+        self.becomesKeyOnlyIfNeeded = true
+        self.worksWhenModal = false
+
+        // Make panel transparent and click-through. A content-view `hitTest`
+        // returning nil does NOT pass clicks to the app behind, so the panel
         // itself must ignore events to stay transparent.
         self.isOpaque = false
         self.backgroundColor = .clear
         OpenClickyWindowLevels.applyCursorOverlayLevel(to: self)
         self.ignoresMouseEvents = true
-        self.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        self.collectionBehavior = Self.overlayCollectionBehavior
         self.isReleasedWhenClosed = false
         self.hasShadow = false
 
-        // Important: Allow the window to appear even when app is not active
+        // Important: Allow the panel to appear even when app is not active
         self.hidesOnDeactivate = false
 
         // Cover the entire screen
@@ -167,7 +179,7 @@ class OverlayWindow: NSWindow {
         }
     }
 
-    // Prevent window from becoming key (no focus stealing)
+    // Prevent panel from becoming key (no focus stealing)
     override var canBecomeKey: Bool {
         return false
     }
@@ -3108,9 +3120,14 @@ final class ClickyAgentDockWindowManager {
 // buddy seamlessly follows the cursor across multiple monitors.
 @MainActor
 class OverlayWindowManager {
+    private static let raiseDebounceNanoseconds: UInt64 = 100_000_000
+
     private var overlayWindows: [OverlayWindow] = []
     private weak var companionManager: CompanionManager?
     private var displayConfigurationObserver: NSObjectProtocol?
+    private var workspaceOrderingObservers: [NSObjectProtocol] = []
+    private var applicationOrderingObservers: [NSObjectProtocol] = []
+    private var pendingRaiseTask: Task<Void, Never>?
     private var interactivityTimer: Timer?
     var hasShownOverlayBefore = false
 
@@ -3130,8 +3147,15 @@ class OverlayWindowManager {
         // The calibration event tap / key monitors are @MainActor resources and
         // cannot be touched from this nonisolated deinit. They are torn down in
         // stopCalibrationKeyboardTracking() via every hideOverlay/fadeOut path.
+        pendingRaiseTask?.cancel()
         if let displayConfigurationObserver {
             NotificationCenter.default.removeObserver(displayConfigurationObserver)
+        }
+        for observer in workspaceOrderingObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        for observer in applicationOrderingObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -3160,10 +3184,11 @@ class OverlayWindowManager {
             window.contentView = hostingView
 
             overlayWindows.append(window)
-            window.orderFrontRegardless()
         }
 
         startInteractivityTracking()
+        startOrderingObservers()
+        raiseOverlayWindows()
     }
 
     func hideOverlay() {
@@ -3172,6 +3197,7 @@ class OverlayWindowManager {
 
     private func hideOverlay(clearCompanionManager: Bool) {
         stopInteractivityTracking()
+        stopOrderingObservers()
         for window in overlayWindows {
             window.orderOut(nil)
             window.contentView = nil
@@ -3179,6 +3205,75 @@ class OverlayWindowManager {
         overlayWindows.removeAll()
         if clearCompanionManager {
             companionManager = nil
+        }
+    }
+
+    // MARK: - Overlay window ordering
+
+    private func startOrderingObservers() {
+        stopOrderingObservers()
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let workspaceNames: [Notification.Name] = [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.didActivateApplicationNotification
+        ]
+        workspaceOrderingObservers = workspaceNames.map { name in
+            workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleRaiseOverlayWindows()
+                }
+            }
+        }
+
+        let defaultCenter = NotificationCenter.default
+        let applicationNames: [Notification.Name] = [
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didResignActiveNotification
+        ]
+        applicationOrderingObservers = applicationNames.map { name in
+            defaultCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleRaiseOverlayWindows()
+                }
+            }
+        }
+    }
+
+    private func stopOrderingObservers() {
+        pendingRaiseTask?.cancel()
+        pendingRaiseTask = nil
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceOrderingObservers {
+            workspaceCenter.removeObserver(observer)
+        }
+        workspaceOrderingObservers.removeAll()
+
+        let defaultCenter = NotificationCenter.default
+        for observer in applicationOrderingObservers {
+            defaultCenter.removeObserver(observer)
+        }
+        applicationOrderingObservers.removeAll()
+    }
+
+    private func scheduleRaiseOverlayWindows() {
+        guard !overlayWindows.isEmpty else { return }
+        pendingRaiseTask?.cancel()
+        pendingRaiseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.raiseDebounceNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingRaiseTask = nil
+            self.raiseOverlayWindows()
+        }
+    }
+
+    private func raiseOverlayWindows() {
+        guard !overlayWindows.isEmpty else { return }
+        for window in overlayWindows {
+            OpenClickyWindowLevels.applyCursorOverlayLevel(to: window)
+            window.collectionBehavior = OverlayWindow.overlayCollectionBehavior
+            window.orderFrontRegardless()
         }
     }
 
@@ -3207,6 +3302,7 @@ class OverlayWindowManager {
     /// Fades out overlay windows over `duration` seconds, then removes them.
     func fadeOutAndHideOverlay(duration: TimeInterval = 0.4) {
         stopInteractivityTracking()
+        stopOrderingObservers()
         let windowsToFade = overlayWindows
         overlayWindows.removeAll()
 

@@ -21,6 +21,20 @@ nonisolated enum AppBundleConfiguration {
     /// TTS-specific.
     static let userDeepgramTTSVoiceDefaultsKey = "openClickyDeepgramTTSVoice"
     static let userDeepgramVoiceAgentThinkModelDefaultsKey = "openClickyDeepgramVoiceAgentThinkModel"
+    static let userLocalAudioBaseURLDefaultsKey = "openClickyLocalAudioBaseURL"
+    static let userLocalAudioPythonPathDefaultsKey = "openClickyLocalAudioPythonPath"
+    static let userLocalAudioHostDefaultsKey = "openClickyLocalAudioHost"
+    static let userLocalAudioPortDefaultsKey = "openClickyLocalAudioPort"
+    static let userLocalAudioTTSModelIDDefaultsKey = "openClickyLocalAudioTTSModelID"
+    static let userLocalAudioTTSVoiceDefaultsKey = "openClickyLocalAudioTTSVoice"
+    static let userLocalAudioSTTModelIDDefaultsKey = "openClickyLocalAudioSTTModelID"
+    static let defaultLocalAudioHost = "127.0.0.1"
+    static let defaultLocalAudioPort = 8010
+    static let defaultLocalAudioBaseURL = "http://127.0.0.1:8010"
+    static let defaultLocalAudioPythonPrimaryDisplayPath = "~/clicky-audio/.venv/bin/python"
+    static let defaultLocalAudioPythonFallbackDisplayPath = "~/clicky-audio/venv/bin/python"
+    static let defaultLocalAudioTTSModelID = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
+    static let defaultLocalAudioSTTModelID = "mlx-community/parakeet-tdt-0.6b-v3"
     static let userTTSProviderDefaultsKey = "openClickyTTSProvider"
     static let openClickyVoicePlaybackVolumeDefaultsKey = "openClickyVoicePlaybackVolume"
     static let defaultVoicePlaybackVolume = 0.45
@@ -296,10 +310,152 @@ nonisolated enum AppBundleConfiguration {
         ?? "cedar"
     }
 
-    /// Selected playback engine — "openai_realtime" (default), "elevenlabs",
-    /// "cartesia", "deepgram", or "microsoft_edge".
+    /// Selected playback engine — defaults to "local_mlx_audio".
     static func ttsProviderRaw() -> String {
-        userDefaultsValue(forKey: userTTSProviderDefaultsKey) ?? "openai_realtime"
+        userDefaultsValue(forKey: userTTSProviderDefaultsKey) ?? "local_mlx_audio"
+    }
+
+    /// Returns any explicitly configured Python path override (before tilde expansion),
+    /// or `nil` when default virtualenv discovery should be used.
+    static func configuredLocalAudioPythonPathOverride() -> String? {
+        userDefaultsValue(forKey: userLocalAudioPythonPathDefaultsKey) ?? stringValue(
+            forKey: "LocalAudioPythonPath",
+            environmentKeys: ["OPENCLICKY_LOCAL_AUDIO_PYTHON_PATH", "MLX_AUDIO_PYTHON"]
+        ) ?? localDevelopmentEnvironmentValue(forKey: "OPENCLICKY_LOCAL_AUDIO_PYTHON_PATH")
+    }
+
+    /// Candidate default virtualenv Python paths in priority order (never resolving symlinks,
+    /// because Python virtualenvs rely on `argv[0]` / symlink path for `sys.prefix`).
+    static func defaultLocalAudioPythonCandidates(fileManager: FileManager = .default) -> [String] {
+        let home = fileManager.homeDirectoryForCurrentUser
+        return [
+            home.appendingPathComponent("clicky-audio/.venv/bin/python").path,
+            home.appendingPathComponent("clicky-audio/venv/bin/python").path
+        ]
+    }
+
+    /// Default Python executable path for `mlx_audio.server`, preferring `.venv` and falling back to `venv`.
+    static func defaultLocalAudioPythonPath(fileManager: FileManager = .default) -> String {
+        let candidates = defaultLocalAudioPythonCandidates(fileManager: fileManager)
+        for candidate in candidates where fileManager.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        return candidates[0]
+    }
+
+    /// Resolved Python executable path for `mlx_audio.server` (tilde-expanded, symlinks preserved).
+    static func localAudioPythonPath(fileManager: FileManager = .default) -> String {
+        if let override = configuredLocalAudioPythonPathOverride() {
+            return expandTildePreservingSymlinks(override, fileManager: fileManager)
+        }
+        return defaultLocalAudioPythonPath(fileManager: fileManager)
+    }
+
+    /// Bind host for the local mlx-audio server (default `127.0.0.1`).
+    static func localAudioHost() -> String {
+        if let explicit = userDefaultsValue(forKey: userLocalAudioHostDefaultsKey) ?? stringValue(
+            forKey: "LocalAudioHost",
+            environmentKeys: ["OPENCLICKY_LOCAL_AUDIO_HOST", "MLX_AUDIO_HOST"]
+        ) ?? localDevelopmentEnvironmentValue(forKey: "OPENCLICKY_LOCAL_AUDIO_HOST") {
+            return explicit
+        }
+        if let legacyBaseURL = userDefaultsValue(forKey: userLocalAudioBaseURLDefaultsKey),
+           let components = URLComponents(string: legacyBaseURL),
+           let host = components.host,
+           !host.isEmpty {
+            return host
+        }
+        return defaultLocalAudioHost
+    }
+
+    /// Raw configured port text from UserDefaults, if any (used to validate user input honestly).
+    static func rawLocalAudioPortOverride() -> String? {
+        userDefaultsValue(forKey: userLocalAudioPortDefaultsKey) ?? stringValue(
+            forKey: "LocalAudioPort",
+            environmentKeys: ["OPENCLICKY_LOCAL_AUDIO_PORT", "MLX_AUDIO_PORT"]
+        ) ?? localDevelopmentEnvironmentValue(forKey: "OPENCLICKY_LOCAL_AUDIO_PORT")
+    }
+
+    /// TCP port for the local mlx-audio server (default `8010`).
+    static func localAudioPort() -> Int {
+        if let rawPort = rawLocalAudioPortOverride(),
+           let parsedPort = Int(rawPort),
+           (1...65535).contains(parsedPort) {
+            return parsedPort
+        }
+        if let legacyBaseURL = userDefaultsValue(forKey: userLocalAudioBaseURLDefaultsKey),
+           let components = URLComponents(string: legacyBaseURL),
+           let port = components.port,
+           (1...65535).contains(port) {
+            return port
+        }
+        return defaultLocalAudioPort
+    }
+
+    /// Builds `http://<host>:<port>` from host and port values.
+    static func localAudioBaseURLString(host: String, port: Int) -> String {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = trimmedHost.isEmpty ? defaultLocalAudioHost : trimmedHost
+        let formattedHost: String
+        if resolvedHost.contains(":"), !resolvedHost.hasPrefix("["), !resolvedHost.hasSuffix("]") {
+            formattedHost = "[\(resolvedHost)]"
+        } else {
+            formattedHost = resolvedHost
+        }
+        return "http://\(formattedHost):\(port)"
+    }
+
+    /// Base URL for the local mlx-audio server (default `http://127.0.0.1:8010`).
+    static func localAudioBaseURL() -> String {
+        let hasExplicitHostOrPort = userDefaultsValue(forKey: userLocalAudioHostDefaultsKey) != nil
+            || userDefaultsValue(forKey: userLocalAudioPortDefaultsKey) != nil
+        if hasExplicitHostOrPort {
+            return localAudioBaseURLString(host: localAudioHost(), port: localAudioPort())
+        }
+        return userDefaultsValue(forKey: userLocalAudioBaseURLDefaultsKey) ?? stringValue(
+            forKey: "LocalAudioBaseURL",
+            environmentKeys: ["OPENCLICKY_LOCAL_AUDIO_BASE_URL", "MLX_AUDIO_BASE_URL"]
+        ) ?? localDevelopmentEnvironmentValue(forKey: "OPENCLICKY_LOCAL_AUDIO_BASE_URL")
+        ?? localAudioBaseURLString(host: localAudioHost(), port: localAudioPort())
+    }
+
+    static func expandTildePreservingSymlinks(_ rawPath: String, fileManager: FileManager = .default) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("~") else { return trimmed }
+        let homePath = fileManager.homeDirectoryForCurrentUser.path
+        if trimmed == "~" {
+            return homePath
+        }
+        if trimmed.hasPrefix("~/") {
+            return homePath + "/" + String(trimmed.dropFirst(2))
+        }
+        return (trimmed as NSString).expandingTildeInPath
+    }
+
+    /// Model ID used for local mlx-audio TTS (`POST /v1/audio/speech`).
+    static func localAudioTTSModelID() -> String {
+        userDefaultsValue(forKey: userLocalAudioTTSModelIDDefaultsKey) ?? stringValue(
+            forKey: "LocalAudioTTSModelID",
+            environmentKeys: ["OPENCLICKY_LOCAL_AUDIO_TTS_MODEL"]
+        ) ?? localDevelopmentEnvironmentValue(forKey: "OPENCLICKY_LOCAL_AUDIO_TTS_MODEL")
+        ?? defaultLocalAudioTTSModelID
+    }
+
+    /// Optional voice name passed to local mlx-audio TTS (`POST /v1/audio/speech`).
+    static func localAudioTTSVoice() -> String? {
+        userDefaultsValue(forKey: userLocalAudioTTSVoiceDefaultsKey) ?? stringValue(
+            forKey: "LocalAudioTTSVoice",
+            environmentKeys: ["OPENCLICKY_LOCAL_AUDIO_TTS_VOICE"]
+        ) ?? localDevelopmentEnvironmentValue(forKey: "OPENCLICKY_LOCAL_AUDIO_TTS_VOICE")
+    }
+
+    /// Model ID used for local mlx-audio STT (`POST /v1/audio/transcriptions`).
+    static func localAudioSTTModelID() -> String {
+        userDefaultsValue(forKey: userLocalAudioSTTModelIDDefaultsKey) ?? stringValue(
+            forKey: "LocalAudioSTTModelID",
+            environmentKeys: ["OPENCLICKY_LOCAL_AUDIO_STT_MODEL"]
+        ) ?? localDevelopmentEnvironmentValue(forKey: "OPENCLICKY_LOCAL_AUDIO_STT_MODEL")
+        ?? defaultLocalAudioSTTModelID
     }
 
     static func voicePlaybackVolume() -> Double {

@@ -224,9 +224,45 @@ nonisolated enum CuaDriverMCPConfiguration {
     }
 }
 
-enum ClickyCodexBackend {
+nonisolated enum ClickyCodexBackend {
     static let defaultOpenAIBaseURL = URL(string: "https://api.openai.com/v1")!
     static let openClickyLocalModelBaseURL = URL(string: "http://127.0.0.1:32124")!
+    static let customProviderModelIDDefaultsKey = "customProviderModelID"
+
+    static func configuredCustomProviderModelID(userDefaults: UserDefaults = .standard) -> String {
+        let raw = userDefaults.string(forKey: customProviderModelIDDefaultsKey) ?? ""
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func setCustomProviderModelID(_ value: String, userDefaults: UserDefaults = .standard) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            userDefaults.removeObject(forKey: customProviderModelIDDefaultsKey)
+        } else {
+            userDefaults.set(trimmed, forKey: customProviderModelIDDefaultsKey)
+        }
+    }
+
+    static func hasCustomBaseURL(workerBaseURL: URL = configuredWorkerBaseURL()) -> Bool {
+        !isDefaultOpenAIBaseURL(workerBaseURL) && !isOpenClickyLocalModelBaseURL(workerBaseURL)
+    }
+
+    /// Resolves the model ID to send for OpenAI-compatible and Codex requests.
+    /// Uses `customProviderModelID` when non-empty and a custom base URL is configured;
+    /// otherwise keeps `fallbackModelID`.
+    static func resolvedModelID(
+        for fallbackModelID: String,
+        workerBaseURL: URL = configuredWorkerBaseURL(),
+        customModelID: String? = nil,
+        userDefaults: UserDefaults = .standard
+    ) -> String {
+        let candidate = (customModelID ?? configuredCustomProviderModelID(userDefaults: userDefaults))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !candidate.isEmpty && hasCustomBaseURL(workerBaseURL: workerBaseURL) {
+            return candidate
+        }
+        return fallbackModelID
+    }
 
     static func configuredWorkerBaseURL() -> URL {
         // Never route Codex agents at the local MLX endpoint: mlx_lm only serves
@@ -284,5 +320,83 @@ enum ClickyCodexBackend {
             normalized += "/v1"
         }
         return normalized.lowercased()
+    }
+}
+
+nonisolated enum OpenAIEndpointResolver {
+    nonisolated struct ResolvedEndpoint: Equatable, Sendable {
+        /// Effective OpenAI-compatible API base URL ending in `/v1` (without trailing slash).
+        let baseURL: URL
+        /// Effective model ID (`customProviderModelID` when set with a custom base URL, else fallback).
+        let modelID: String
+        /// True when a custom OpenAI-compatible base URL is configured instead of OpenAI's default.
+        let usesCustomBaseURL: Bool
+
+        /// Joins a relative or `/v1/...` API path onto `baseURL` without duplicating `/v1`.
+        func url(appendingPath path: String) -> URL {
+            var relative = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            while relative.hasPrefix("/") {
+                relative.removeFirst()
+            }
+            if relative == "v1" {
+                return baseURL
+            }
+            if relative.hasPrefix("v1/") {
+                relative.removeFirst(3)
+            }
+            guard !relative.isEmpty else { return baseURL }
+            var resolved = baseURL
+            for component in relative.split(separator: "/") {
+                resolved.appendPathComponent(String(component), isDirectory: false)
+            }
+            return resolved
+        }
+
+        var responsesURL: URL {
+            url(appendingPath: "responses")
+        }
+
+        var chatCompletionsURL: URL {
+            url(appendingPath: "chat/completions")
+        }
+    }
+
+    static func effectiveBaseURL(
+        workerBaseURL: URL = ClickyCodexBackend.configuredWorkerBaseURL()
+    ) -> URL {
+        let withV1 = workerBaseURL.lastPathComponent == "v1"
+            ? workerBaseURL
+            : workerBaseURL.appendingPathComponent("v1", isDirectory: false)
+        var endpoint = withV1.absoluteString
+        while endpoint.hasSuffix("/") {
+            endpoint.removeLast()
+        }
+        return URL(string: endpoint) ?? ClickyCodexBackend.defaultOpenAIBaseURL
+    }
+
+    static func usesCustomBaseURL(
+        workerBaseURL: URL = ClickyCodexBackend.configuredWorkerBaseURL()
+    ) -> Bool {
+        ClickyCodexBackend.hasCustomBaseURL(workerBaseURL: workerBaseURL)
+    }
+
+    static func resolve(
+        modelID fallbackModelID: String,
+        workerBaseURL: URL = ClickyCodexBackend.configuredWorkerBaseURL(),
+        customModelID: String? = nil,
+        userDefaults: UserDefaults = .standard
+    ) -> ResolvedEndpoint {
+        let baseURL = effectiveBaseURL(workerBaseURL: workerBaseURL)
+        let resolvedModelID = ClickyCodexBackend.resolvedModelID(
+            for: fallbackModelID,
+            workerBaseURL: workerBaseURL,
+            customModelID: customModelID,
+            userDefaults: userDefaults
+        )
+        return ResolvedEndpoint(
+            baseURL: baseURL,
+            modelID: resolvedModelID,
+            usesCustomBaseURL: ClickyCodexBackend.hasCustomBaseURL(workerBaseURL: workerBaseURL)
+        )
     }
 }

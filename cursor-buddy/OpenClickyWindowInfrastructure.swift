@@ -25,10 +25,9 @@ enum OpenClickyWindowLevels {
     /// when the main window opens, while still remaining below active drags.
     static let statusSurface = NSWindow.Level(rawValue: Int(interactiveCeiling) - 1)
 
-    /// The passive cursor and visual-guidance overlay should remain visible
-    /// over OpenClicky's main dialog, but it is click-through and must stay
-    /// below active macOS drag images/drop previews.
-    static let cursorOverlay = statusSurface
+    /// The passive cursor overlay sits above full-screen windows and above
+    /// OpenClicky's own panels while remaining click-through.
+    static let cursorOverlay = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
 
     /// The main OpenClicky panel stays below the compact notch surface but
     /// above normal app/menu/status surfaces.

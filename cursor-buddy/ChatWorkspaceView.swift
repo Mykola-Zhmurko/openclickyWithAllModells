@@ -295,7 +295,7 @@ struct ChatWorkspaceView: View {
   }
 
   private var currentModelLabel: String {
-    let id = companionManager.codexAgentSession.model
+    let id = companionManager.codexAgentSession.resolvedModel
     let pool = OpenClickyModelCatalog.voiceResponseModels + OpenClickyModelCatalog.codexActionsModels
     return pool.first(where: { $0.id == id })?.label ?? id
   }

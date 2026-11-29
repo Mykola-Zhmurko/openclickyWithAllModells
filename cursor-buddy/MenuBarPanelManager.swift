@@ -227,6 +227,16 @@ final class MenuBarPanelManager: NSObject {
         menu.addItem(.separator())
         menu.addItem(agentHistoryMenuItem())
 
+        menu.addItem(.separator())
+        let quitItem = NSMenuItem(
+            title: "OpenClicky beenden",
+            action: #selector(quitOpenClickyFromStatusMenu),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command, .option]
+        quitItem.target = self
+        menu.addItem(quitItem)
+
         menu.popUp(positioning: quickItem, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
     }
 
@@ -286,6 +296,11 @@ final class MenuBarPanelManager: NSObject {
         companionManager.showCodexHUD()
     }
 
+    @objc private func quitOpenClickyFromStatusMenu() {
+        print("[OpenClicky][Quit] Status-menu quit item invoked.")
+        CompanionAppDelegate.requestRealQuit(reason: "status_bar_menu")
+    }
+
     // MARK: - Panel Lifecycle
 
     private func showPanel() {
@@ -318,7 +333,7 @@ final class MenuBarPanelManager: NSObject {
         }
     }
 
-    private func hidePanel() {
+    func hidePanel() {
         panel?.orderOut(nil)
         removeClickOutsideMonitor()
     }
@@ -903,6 +918,16 @@ final class AgentMenuBarStatusManager: NSObject {
         menu.addItem(.separator())
         menu.addItem(agentHistoryMenuItem())
 
+        menu.addItem(.separator())
+        let quitItem = NSMenuItem(
+            title: "OpenClicky beenden",
+            action: #selector(quitOpenClickyFromAgentMenu),
+            keyEquivalent: "q"
+        )
+        quitItem.keyEquivalentModifierMask = [.command, .option]
+        quitItem.target = self
+        menu.addItem(quitItem)
+
         menu.popUp(positioning: quickItem, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
     }
 
@@ -977,6 +1002,11 @@ final class AgentMenuBarStatusManager: NSObject {
                 focusedAgentSessionID: sessionID
             )
         }
+    }
+
+    @objc private func quitOpenClickyFromAgentMenu() {
+        print("[OpenClicky][Quit] Agent-menu quit item invoked.")
+        CompanionAppDelegate.requestRealQuit(reason: "agent_status_bar_menu")
     }
 
     private func tooltip(for item: ClickyAgentDockItem) -> String {

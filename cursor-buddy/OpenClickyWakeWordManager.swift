@@ -60,7 +60,7 @@ final class OpenClickyWakeWordManager: NSObject, ObservableObject {
 
     var onWakeWordDetected: ((String) -> Void)?
 
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine: AVAudioEngine?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var hasInstalledInputTap = false
@@ -127,7 +127,7 @@ final class OpenClickyWakeWordManager: NSObject, ObservableObject {
     }
 
     func stop(reason: String = "stopped") {
-        let hadActiveSession = isListening || isStarting || recognitionTask != nil || audioEngine.isRunning
+        let hadActiveSession = isListening || isStarting || recognitionTask != nil || (audioEngine?.isRunning ?? false)
         // Invalidate an in-flight async permission/start sequence before
         // changing the visible state. Without this, granting a permission
         // after Stop would start the microphone listener again.
@@ -163,14 +163,23 @@ final class OpenClickyWakeWordManager: NSObject, ObservableObject {
             }
         }
 
-        let inputNode = audioEngine.inputNode
+        let engine: AVAudioEngine
+        if let existing = audioEngine {
+            engine = existing
+        } else {
+            let created = AVAudioEngine()
+            audioEngine = created
+            engine = created
+        }
+
+        let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak recognitionRequest] buffer, _ in
             recognitionRequest?.append(buffer)
         }
         hasInstalledInputTap = true
-        audioEngine.prepare()
-        try audioEngine.start()
+        engine.prepare()
+        try engine.start()
     }
 
     private func handleRecognitionEvent(
@@ -226,10 +235,10 @@ final class OpenClickyWakeWordManager: NSObject, ObservableObject {
 
     private func tearDownRecognition(cancelTask: Bool) {
         if hasInstalledInputTap {
-            audioEngine.inputNode.removeTap(onBus: 0)
+            audioEngine?.inputNode.removeTap(onBus: 0)
             hasInstalledInputTap = false
         }
-        if audioEngine.isRunning {
+        if let audioEngine, audioEngine.isRunning {
             audioEngine.stop()
         }
         if cancelTask {

@@ -327,7 +327,7 @@ private struct OpenClickyRuntimeSessionRow: View {
 
                 HStack(spacing: 10) {
                     Label(session.progressStage.label, systemImage: "waveform.path.ecg")
-                    Label(session.model, systemImage: "cpu")
+                    Label(session.resolvedModel, systemImage: "cpu")
                     Label(shortID, systemImage: "number")
                     if let prompt = session.lastSubmittedPromptText, !prompt.isEmpty {
                         Label(Self.short(prompt), systemImage: "text.bubble")

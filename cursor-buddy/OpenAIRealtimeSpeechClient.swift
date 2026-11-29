@@ -125,6 +125,7 @@ final class OpenAIRealtimeSpeechClient: OpenClickyTTSClient {
     }
 
     func warmUpConnection() {
+        guard !OpenAIEndpointResolver.usesCustomBaseURL() else { return }
         guard let url = URL(string: "https://api.openai.com/v1/realtime") else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"

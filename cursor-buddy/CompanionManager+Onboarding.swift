@@ -282,7 +282,7 @@ extension CompanionManager {
                 "source": "agent_suggested_action",
                 "sessionID": session.id.uuidString,
                 "title": session.title,
-                "model": session.model
+                "model": session.resolvedModel
             ]
         )
         if isAdvancedModeEnabled {

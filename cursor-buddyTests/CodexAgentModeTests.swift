@@ -645,4 +645,122 @@ struct CodexAgentModeTests {
         #expect(prompt.contains("Would you like me to find some skills?"))
         #expect(prompt.contains("Would you like me to do anything else?"))
     }
+
+    @Test func customProviderModelIDResolvesOnlyWhenCustomBaseURLIsConfigured() throws {
+        let customBaseURL = URL(string: "https://api.example.test/v1")!
+
+        #expect(
+            ClickyCodexBackend.resolvedModelID(
+                for: "gpt-5.6-sol",
+                workerBaseURL: customBaseURL,
+                customModelID: "  deepseek-flash  "
+            ) == "deepseek-flash"
+        )
+        #expect(
+            ClickyCodexBackend.resolvedModelID(
+                for: "gpt-5.6-sol",
+                workerBaseURL: customBaseURL,
+                customModelID: "   "
+            ) == "gpt-5.6-sol"
+        )
+        #expect(
+            ClickyCodexBackend.resolvedModelID(
+                for: "gpt-5.6-sol",
+                workerBaseURL: ClickyCodexBackend.defaultOpenAIBaseURL,
+                customModelID: "deepseek-flash"
+            ) == "gpt-5.6-sol"
+        )
+        #expect(
+            ClickyCodexBackend.resolvedModelID(
+                for: "openclicky-local-model",
+                workerBaseURL: ClickyCodexBackend.openClickyLocalModelBaseURL,
+                customModelID: "deepseek-flash"
+            ) == "openclicky-local-model"
+        )
+    }
+
+    @Test func codexPointDetectorExecArgumentsUseResolvedCustomModelID() throws {
+        let defaults = UserDefaults.standard
+        let previousBaseURL = defaults.string(forKey: "clickyAgentBaseURL")
+        let previousCustomModelID = defaults.string(forKey: ClickyCodexBackend.customProviderModelIDDefaultsKey)
+        defer {
+            if let previousBaseURL {
+                defaults.set(previousBaseURL, forKey: "clickyAgentBaseURL")
+            } else {
+                defaults.removeObject(forKey: "clickyAgentBaseURL")
+            }
+            if let previousCustomModelID {
+                defaults.set(previousCustomModelID, forKey: ClickyCodexBackend.customProviderModelIDDefaultsKey)
+            } else {
+                defaults.removeObject(forKey: ClickyCodexBackend.customProviderModelIDDefaultsKey)
+            }
+        }
+
+        defaults.set("https://api.example.test/v1", forKey: "clickyAgentBaseURL")
+        ClickyCodexBackend.setCustomProviderModelID("deepseek-flash")
+
+        let arguments = CodexPointDetector.testCodexExecArguments()
+        let modelFlagIndex = try #require(arguments.firstIndex(of: "--model"))
+        #expect(arguments[modelFlagIndex + 1] == "deepseek-flash")
+
+        ClickyCodexBackend.setCustomProviderModelID("")
+        let fallbackArguments = CodexPointDetector.testCodexExecArguments()
+        let fallbackIndex = try #require(fallbackArguments.firstIndex(of: "--model"))
+        #expect(fallbackArguments[fallbackIndex + 1] == "gpt-5.6-sol")
+    }
+
+    @Test func openAIEndpointResolverUsesCustomBaseURLAndModelOrDefaultsToOpenAI() throws {
+        let defaultEndpoint = OpenAIEndpointResolver.resolve(
+            modelID: "gpt-5.6-sol",
+            workerBaseURL: ClickyCodexBackend.defaultOpenAIBaseURL,
+            customModelID: "deepseek-flash"
+        )
+        #expect(!defaultEndpoint.usesCustomBaseURL)
+        #expect(defaultEndpoint.baseURL.absoluteString == "https://api.openai.com/v1")
+        #expect(defaultEndpoint.responsesURL.absoluteString == "https://api.openai.com/v1/responses")
+        #expect(defaultEndpoint.chatCompletionsURL.absoluteString == "https://api.openai.com/v1/chat/completions")
+        #expect(defaultEndpoint.url(appendingPath: "/v1/responses").absoluteString == "https://api.openai.com/v1/responses")
+        #expect(defaultEndpoint.url(appendingPath: "/v1/chat/completions").absoluteString == "https://api.openai.com/v1/chat/completions")
+        #expect(defaultEndpoint.modelID == "gpt-5.6-sol")
+
+        let deepSeekWithV1 = OpenAIEndpointResolver.resolve(
+            modelID: "gpt-5.6-sol",
+            workerBaseURL: URL(string: "https://api.deepseek.com/v1")!,
+            customModelID: "deepseek-flash"
+        )
+        #expect(deepSeekWithV1.usesCustomBaseURL)
+        #expect(deepSeekWithV1.baseURL.absoluteString == "https://api.deepseek.com/v1")
+        #expect(deepSeekWithV1.responsesURL.absoluteString == "https://api.deepseek.com/v1/responses")
+        #expect(deepSeekWithV1.chatCompletionsURL.absoluteString == "https://api.deepseek.com/v1/chat/completions")
+        #expect(deepSeekWithV1.url(appendingPath: "/v1/responses").absoluteString == "https://api.deepseek.com/v1/responses")
+        #expect(deepSeekWithV1.url(appendingPath: "/v1/chat/completions").absoluteString == "https://api.deepseek.com/v1/chat/completions")
+        #expect(deepSeekWithV1.modelID == "deepseek-flash")
+
+        let deepSeekWithoutV1 = OpenAIEndpointResolver.resolve(
+            modelID: "gpt-5.6-sol",
+            workerBaseURL: URL(string: "https://api.deepseek.com/")!,
+            customModelID: "deepseek-flash"
+        )
+        #expect(deepSeekWithoutV1.usesCustomBaseURL)
+        #expect(deepSeekWithoutV1.baseURL.absoluteString == "https://api.deepseek.com/v1")
+        #expect(deepSeekWithoutV1.responsesURL.absoluteString == "https://api.deepseek.com/v1/responses")
+        #expect(deepSeekWithoutV1.modelID == "deepseek-flash")
+    }
+
+    @Test func openAIAPIResolvesCustomEndpointDynamically() throws {
+        let customEndpoint = OpenAIEndpointResolver.resolve(
+            modelID: "gpt-5.6-sol",
+            workerBaseURL: URL(string: "https://api.deepseek.com/v1")!,
+            customModelID: "deepseek-flash"
+        )
+        let api = OpenAIAPI(
+            apiKey: "test-deepseek-key",
+            model: "gpt-5.6-sol",
+            endpointResolver: { _ in customEndpoint }
+        )
+
+        #expect(api.resolvedEndpoint.baseURL.absoluteString == "https://api.deepseek.com/v1")
+        #expect(api.resolvedEndpoint.responsesURL.absoluteString == "https://api.deepseek.com/v1/responses")
+        #expect(api.resolvedEndpoint.modelID == "deepseek-flash")
+    }
 }

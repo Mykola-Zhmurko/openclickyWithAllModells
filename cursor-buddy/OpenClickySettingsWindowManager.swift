@@ -61,6 +61,10 @@ final class OpenClickySettingsWindowManager: NSObject {
         }
     }
 
+    func close() {
+        window?.close()
+    }
+
     private func bringSettingsWindowToFront(_ settingsWindow: NSWindow, shouldCenter: Bool, targetScreen: NSScreen?) {
         // Keep Settings above OpenClicky's own panels while the app is active, and
         // drop it to `.normal` while another app is in front.
@@ -167,39 +171,27 @@ final class OpenClickySettingsWindowManager: NSObject {
 
 private enum OpenClickySettingsSection: String, CaseIterable, Identifiable {
     case basic
-    case advancedProviders
-    case computerUse
-    case permissions
-    case agents
-    case automations
-    case connections
     case models
+    case agents
+    case system
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .basic: return "Basic"
-        case .advancedProviders: return "Advanced Providers"
-        case .computerUse: return "Computer Use"
-        case .permissions: return "Permissions"
-        case .agents: return "Agents"
-        case .automations: return "Automations"
-        case .connections: return "System & Logs"
         case .models: return "Models"
+        case .agents: return "Agents"
+        case .system: return "System"
         }
     }
 
     var systemImageName: String {
         switch self {
         case .basic: return "gearshape"
-        case .advancedProviders: return "key"
-        case .computerUse: return "macwindow.and.cursorarrow"
-        case .permissions: return "hand.raised"
-        case .agents: return "person.2"
-        case .automations: return "calendar.badge.clock"
-        case .connections: return "server.rack"
         case .models: return "cpu"
+        case .agents: return "person.2"
+        case .system: return "server.rack"
         }
     }
 }
@@ -213,15 +205,37 @@ struct OpenClickySettingsView: View {
     @ObservedObject private var wakeWordManager: OpenClickyWakeWordManager
     @ObservedObject private var session: CodexAgentSession
     @ObservedObject private var nativeComputerUseController: OpenClickyNativeComputerUseController
+    @ObservedObject private var localMLXAudioServerController = LocalMLXAudioServerController.shared
     @ObservedObject private var petLibrary = ClickyBuddyPetLibrary.shared
     @StateObject private var openPetsCatalog = OpenPetsCatalogStore()
-    @StateObject private var localSpeechModelManager = OpenClickyLocalSpeechModelManager.shared
     @StateObject private var localModelDownloadService = OpenClickyLocalModelDownloadService.shared
     @StateObject private var localInferenceRuntime = OpenClickyLocalInferenceRuntimeManager.shared
     @AppStorage(ClickyAccentTheme.userDefaultsKey) private var selectedAccentThemeID = ClickyAccentTheme.blue.rawValue
     @AppStorage(ClickyCursorAvatarStyle.userDefaultsKey) private var avatarStyleRawValue = ClickyCursorAvatarStyle.default.storageValue
     @State private var userAnthropicAPIKey = ""
     @State private var codexAgentBaseURL = ""
+    @State private var customProviderModelID = ""
+    @State private var localAudioPythonPath: String
+    @State private var localAudioHost: String
+    @State private var localAudioPort: String
+    @AppStorage(AppBundleConfiguration.userLocalAudioTTSModelIDDefaultsKey) private var localAudioTTSModelID = AppBundleConfiguration.defaultLocalAudioTTSModelID
+    @AppStorage(AppBundleConfiguration.userLocalAudioTTSVoiceDefaultsKey) private var localAudioTTSVoice = ""
+    @AppStorage(AppBundleConfiguration.userLocalAudioSTTModelIDDefaultsKey) private var localAudioSTTModelID = AppBundleConfiguration.defaultLocalAudioSTTModelID
+    @State private var isTestingLocalTTS = false
+    @State private var localTTSTestMessage: String?
+    @State private var localTTSTestSucceeded: Bool?
+    @State private var isTestingLocalSTT = false
+    @State private var localSTTTestMessage: String?
+    @State private var localSTTTestSucceeded: Bool?
+    @State private var localAudioModelIDs: [String] = []
+    @State private var localAudioVoiceIDs: [String] = []
+    @State private var localAudioCatalogServerReachable = true
+    @State private var isLoadingLocalAudioCatalog = false
+    @State private var isUsingCustomLocalTTSModel = false
+    @State private var isUsingCustomLocalTTSVoice = false
+    @State private var isUsingCustomLocalSTTModel = false
+    @State private var localAudioCatalogRefreshTask: Task<Void, Never>?
+    @State private var localAudioVoicesRefreshTask: Task<Void, Never>?
     @State private var userElevenLabsAPIKey = ""
     @AppStorage(AppBundleConfiguration.userElevenLabsVoiceIDDefaultsKey) private var userElevenLabsVoiceID = ""
     @State private var userCartesiaAPIKey = ""
@@ -271,12 +285,19 @@ struct OpenClickySettingsView: View {
         "coral", "echo", "sage", "shimmer", "verse"
     ]
     private static let notificationSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
+    private static let localAudioCustomEntrySentinel = "__openclicky_custom_local_audio_entry__"
 
     init(companionManager: CompanionManager) {
         self.companionManager = companionManager
         self.wakeWordManager = companionManager.wakeWordManager
         self.session = companionManager.codexAgentSession
         self.nativeComputerUseController = companionManager.nativeComputerUseController
+        self._localAudioPythonPath = State(initialValue: AppBundleConfiguration.localAudioPythonPath())
+        self._localAudioHost = State(initialValue: AppBundleConfiguration.localAudioHost())
+        self._localAudioPort = State(
+            initialValue: AppBundleConfiguration.rawLocalAudioPortOverride()
+                ?? String(AppBundleConfiguration.localAudioPort())
+        )
     }
 
     private var appFont: OpenClickyResponseCaptionFont {
@@ -333,9 +354,6 @@ struct OpenClickySettingsView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        if selectedSection != .models && selectedSection != .permissions && selectedSection != .agents {
-                            OpenClickyProfileSelectorView(companionManager: companionManager)
-                        }
                         sectionHeader
                         selectedPanel
                     }
@@ -387,10 +405,10 @@ struct OpenClickySettingsView: View {
             Text(localModelDeletionError ?? "")
         }
         .onChange(of: selectedSection) { _, newSection in
-            if newSection == .connections, !gogCLIStatus.isInstalled, !isRefreshingGogCLIStatus {
-                refreshGogCLIStatus()
-            }
-            if newSection == .permissions {
+            if newSection == .system {
+                if !gogCLIStatus.isInstalled, !isRefreshingGogCLIStatus {
+                    refreshGogCLIStatus()
+                }
                 refreshNotificationAuthorizationStatus()
             }
         }
@@ -408,6 +426,7 @@ struct OpenClickySettingsView: View {
         userElevenLabsAPIKey = AppBundleConfiguration.elevenLabsAPIKey() ?? ""
         userCartesiaAPIKey = AppBundleConfiguration.cartesiaAPIKey() ?? ""
         codexAgentBaseURL = UserDefaults.standard.string(forKey: "clickyAgentBaseURL") ?? ""
+        customProviderModelID = ClickyCodexBackend.configuredCustomProviderModelID()
     }
 
     private var sidebar: some View {
@@ -466,21 +485,13 @@ struct OpenClickySettingsView: View {
     private var sectionSubtitle: String {
         switch selectedSection {
         case .basic:
-            return "Working defaults, voice status, permission status, and everyday OpenClicky controls."
-        case .advancedProviders:
-            return "Provider credentials, voice services, Agent Mode defaults, and external service configuration."
-        case .computerUse:
-            return "In-app Native Computer Use, pointing models, and cuaDriver configuration."
-        case .permissions:
-            return "macOS access permissions for voice, screen content, pointing, and system automation."
-        case .agents:
-            return "Specialist agents with their own soul, memory, instructions, and inherited or custom skills and tools."
-        case .automations:
-            return "Scheduled prompts and workflows. Interval (every N minutes) or 5-field cron, optionally bound to a specialist agent."
-        case .connections:
-            return "Google Workspace, persistent memory folders, logs, widgets, and utilities."
+            return "Everyday voice controls, appearance, and in-app computer use."
         case .models:
-            return "Offline model installs and the local inference runtime that gets models ready for use."
+            return "Offline models: what is installed, what the runtime starts, and which model answers."
+        case .agents:
+            return "Specialist agents, scheduled prompts, and Agent Mode defaults."
+        case .system:
+            return "macOS access permissions, Google Workspace, logs, and utilities."
         }
     }
 
@@ -535,20 +546,12 @@ struct OpenClickySettingsView: View {
         switch selectedSection {
         case .basic:
             basicPanel
-        case .advancedProviders:
-            advancedProvidersPanel
-        case .computerUse:
-            computerUsePanel
-        case .permissions:
-            permissionsPanel
+        case .models:
+            modelsPanel
         case .agents:
             agentsPanel
-        case .automations:
-            automationsPanel
-        case .connections:
-            connectionsPanel
-        case .models:
-            superAdvancedPanel
+        case .system:
+            systemPanel
         }
     }
 
@@ -570,13 +573,9 @@ struct OpenClickySettingsView: View {
                 .padding(14)
 
                 valueRow(
-                    title: wakeWordManager.isListening ? "Wake word armed" : "Wake word",
-                    subtitle: companionManager.voiceActivationMode.usesWakeWord
-                        ? (wakeWordManager.isListening
-                            ? "Say \"Hey Clicky\" to start a voice turn. Wake detection uses on-device Apple Speech."
-                            : "Activation keys toggle the local Hey Clicky listener; always-listening mode starts it automatically.")
-                        : "Disabled while Push to talk is selected.",
-                    systemImageName: wakeWordManager.isListening ? "ear.badge.waveform" : "ear"
+                    title: "Wake word",
+                    subtitle: "Disabled while Lokal (mlx-audio) is active. Use Push to talk.",
+                    systemImageName: "ear"
                 )
 
                 if let wakeWordError = wakeWordManager.lastErrorMessage,
@@ -589,9 +588,7 @@ struct OpenClickySettingsView: View {
 
                 valueRow(
                     title: "Current transcription",
-                    subtitle: OpenClickyModelCatalog.isSpeechModelID(companionManager.selectedModel)
-                        ? "Bypassed because the selected response model owns live speech input."
-                        : companionManager.buddyDictationManager.transcriptionProviderDisplayName,
+                    subtitle: companionManager.buddyDictationManager.transcriptionProviderDisplayName,
                     systemImageName: "waveform"
                 )
 
@@ -651,50 +648,7 @@ struct OpenClickySettingsView: View {
                 }
             }
 
-            if isLocalVoiceRoute {
-                settingsGroup("Local listening") {
-                    localSpeechModelStatusRow
-
-                    basicLocalListeningActionRow
-
-                    if let localSpeechError = localSpeechModelManager.lastErrorMessage,
-                       !localSpeechError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        warningRow(
-                            title: "Parakeet model",
-                            subtitle: localSpeechError
-                        )
-                    }
-                }
-            } else if isRealtimeVoiceRoute {
-                settingsGroup("Realtime voice") {
-                    valueRow(
-                        title: "Local listening hidden",
-                        subtitle: "Realtime is selected, so OpenClicky sends microphone audio directly to the Realtime model instead of configuring Parakeet or Apple Speech here.",
-                        systemImageName: "waveform.badge.mic"
-                    )
-                    actionRow(title: "Use local listening route", systemImageName: "waveform.badge.mic") {
-                        useLocalListeningRoute()
-                    }
-                }
-            }
-
-            settingsGroup("Permission status") {
-                permissionRow(
-                    title: "Accessibility",
-                    isGranted: companionManager.hasAccessibilityPermission,
-                    settingsURL: URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
-                )
-                permissionRow(
-                    title: "Screen Recording",
-                    isGranted: companionManager.hasScreenRecordingPermission,
-                    settingsURL: URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
-                )
-                permissionRow(
-                    title: "Microphone",
-                    isGranted: companionManager.hasMicrophonePermission,
-                    settingsURL: URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!
-                )
-            }
+            localMLXAudioSettingsGroup
 
             settingsGroup("Companion") {
                 toggleRow(
@@ -829,426 +783,483 @@ struct OpenClickySettingsView: View {
                 }
                 .padding(14)
             }
+
+            computerUsePanel
         }
     }
 
-    private var localSpeechModelStatusRow: some View {
-        let selectedVersion = localSpeechModelManager.selectedVersion
-        let state = localSpeechModelManager.state(for: selectedVersion)
-        let title = localSpeechModelManager.isAppleSilicon ? "Parakeet local STT" : "Parakeet local STT unavailable"
-        let subtitle: String
-        if localSpeechModelManager.isAppleSilicon {
-            subtitle = "\(selectedVersion.label): \(state.label). \(localSpeechRouteDetail)"
-        } else {
-            subtitle = "Parakeet requires Apple Silicon. Use Apple Speech or a configured cloud STT provider on this Mac."
+    private var localMLXAudioServerStateColor: Color {
+        switch localMLXAudioServerController.state {
+        case .running:
+            return .green
+        case .starting:
+            return .orange
+        case .failed:
+            return .red
+        case .stopped:
+            return .secondary.opacity(0.55)
         }
-        return valueRow(
-            title: title,
-            subtitle: subtitle,
-            systemImageName: state.isReady ? "checkmark.circle" : "waveform"
-        )
     }
 
-    private var localSpeechRouteDetail: String {
-        if companionManager.buddyDictationManager.transcriptionProviderID == BuddyTranscriptionProviderID.parakeet.rawValue {
-            return "Selected for local listening."
-        }
-        if companionManager.buddyDictationManager.transcriptionProviderID == BuddyTranscriptionProviderID.automatic.rawValue {
-            return localSpeechModelManager.isSelectedModelReady
-                ? "Automatic can use Parakeet because the selected local model is ready."
-                : "Automatic stays on configured cloud or Apple Speech until a local Parakeet model is ready."
-        }
-        return localSpeechModelManager.isSelectedModelReady
-            ? "Parakeet is ready if you want to switch local listening to it."
-            : "Download a Parakeet model in Advanced Providers before selecting it."
-    }
+    private var localMLXAudioSettingsGroup: some View {
+        settingsGroup("Lokal (mlx-audio)") {
+            HStack(alignment: .center, spacing: 12) {
+                Circle()
+                    .fill(localMLXAudioServerStateColor)
+                    .frame(width: 9, height: 9)
+                    .frame(width: 20, alignment: .center)
 
-    private func localSpeechModelSubtitle(for version: OpenClickyLocalSpeechModelVersion) -> String {
-        "\(version.subtitle) - \(localSpeechModelManager.state(for: version).label)"
-    }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Server: \(localMLXAudioServerController.state.displayLabel)")
+                        .font(appUIFont(size: bodyFontSize, weight: .medium))
+                    Text(localMLXAudioServerController.statusDetail)
+                        .font(appUIFont(size: subtextFontSize, weight: .regular))
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(localMLXAudioServerController.processIdentitySummary)
+                        .font(.system(size: max(10, subtextFontSize), design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                }
 
-    @ViewBuilder
-    private var basicLocalListeningActionRow: some View {
-        let selectedVersion = localSpeechModelManager.selectedVersion
-        switch localSpeechModelManager.state(for: selectedVersion) {
-        case .ready:
-            actionRow(title: "Use Parakeet for local listening input", systemImageName: "waveform.badge.mic") {
-                companionManager.setVoiceTranscriptionProvider(BuddyTranscriptionProviderID.parakeet.rawValue)
+                Spacer()
+
+                HStack(spacing: 8) {
+                    if localMLXAudioServerController.state.isStarting {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+
+                    if localMLXAudioServerController.hasPendingConfigurationChanges {
+                        Button("Restart") {
+                            companionManager.restartLocalAudioServer()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if localMLXAudioServerController.state.isRunning || localMLXAudioServerController.state.isStarting {
+                        Button("Stop") {
+                            companionManager.stopLocalAudioServer()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button("Start") {
+                            companionManager.startLocalAudioServer()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
             }
-        case .downloading:
-            actionRow(title: "Cancel Parakeet download", systemImageName: "xmark.circle") {
-                localSpeechModelManager.cancelDownload(selectedVersion)
-            }
-        case .notDownloaded, .failed:
-            actionRow(title: "Open Advanced Providers", systemImageName: "slider.horizontal.3") {
-                selectedSection = .advancedProviders
-            }
-        }
-    }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
 
-    private var detailedLocalListeningGroup: some View {
-        settingsGroup("Local listening installs") {
-            localSpeechModelStatusRow
+            if let failureMessage = localMLXAudioServerController.state.failureMessage {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.orange)
+                        Text("Server error")
+                            .font(appUIFont(size: bodyFontSize, weight: .medium))
+                    }
 
-            if localSpeechModelManager.isAppleSilicon {
-                LazyVGrid(columns: settingsOptionColumns(2), spacing: 8) {
-                    ForEach(OpenClickyLocalSpeechModelVersion.allCases) { version in
-                        optionButton(
-                            title: version.label,
-                            subtitle: localSpeechModelSubtitle(for: version),
-                            isSelected: localSpeechModelManager.selectedVersion == version,
-                            action: {
-                                localSpeechModelManager.setSelectedVersion(version)
-                                if companionManager.buddyDictationManager.transcriptionProviderID == BuddyTranscriptionProviderID.parakeet.rawValue,
-                                   !localSpeechModelManager.state(for: version).isReady {
-                                    companionManager.setVoiceTranscriptionProvider(BuddyTranscriptionProviderID.appleSpeech.rawValue)
-                                }
-                            }
+                    if failureMessage.contains("\n") {
+                        ScrollView {
+                            Text(failureMessage)
+                                .font(.system(size: max(10, subtextFontSize), design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 180)
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.primary.opacity(0.05))
                         )
+                    } else {
+                        Text(failureMessage)
+                            .font(appUIFont(size: subtextFontSize, weight: .regular))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.top, 2)
-                .padding(.bottom, 10)
-
-                localSpeechModelActionRow
+                .padding(.vertical, 10)
             }
-        }
-    }
 
-    @ViewBuilder
-    private var localSpeechModelActionRow: some View {
-        let selectedVersion = localSpeechModelManager.selectedVersion
-        switch localSpeechModelManager.state(for: selectedVersion) {
-        case .downloading:
-            actionRow(title: "Cancel Parakeet download", systemImageName: "xmark.circle") {
-                localSpeechModelManager.cancelDownload(selectedVersion)
+            valueRow(
+                title: "Server log",
+                subtitle: localMLXAudioServerController.resolvedLogPath,
+                systemImageName: "doc.text",
+                openPath: localMLXAudioServerController.resolvedLogPath
+            )
+
+            textFieldRow(
+                title: "Python path",
+                subtitle: "Virtualenv Python with mlx-audio (default: ~/clicky-audio/.venv/bin/python, fallback: ~/clicky-audio/venv/bin/python).",
+                systemImageName: "terminal",
+                placeholder: AppBundleConfiguration.defaultLocalAudioPythonPrimaryDisplayPath,
+                text: Binding(
+                    get: { localAudioPythonPath },
+                    set: {
+                        localAudioPythonPath = $0
+                        companionManager.setLocalAudioPythonPath($0)
+                    }
+                )
+            )
+
+            editableFieldRow(
+                title: "Host and port",
+                subtitle: "Bind address for mlx_audio.server (default: 127.0.0.1:8010). Endpoint: \(AppBundleConfiguration.localAudioBaseURL())",
+                systemImageName: "server.rack"
+            ) {
+                HStack(spacing: 8) {
+                    TextField(
+                        AppBundleConfiguration.defaultLocalAudioHost,
+                        text: Binding(
+                            get: { localAudioHost },
+                            set: {
+                                localAudioHost = $0
+                                companionManager.setLocalAudioHost($0)
+                            }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(appUIFont(size: max(11, bodyFontSize - 1), weight: .regular))
+
+                    Text(":")
+                        .font(appUIFont(size: bodyFontSize, weight: .medium))
+                        .foregroundColor(.secondary)
+
+                    TextField(
+                        String(AppBundleConfiguration.defaultLocalAudioPort),
+                        text: Binding(
+                            get: { localAudioPort },
+                            set: {
+                                localAudioPort = $0
+                                companionManager.setLocalAudioPort($0)
+                            }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: max(11, bodyFontSize - 1), design: .monospaced))
+                    .frame(width: 86)
+                }
             }
-        case .ready:
-            actionRow(title: "Use Parakeet for local listening input", systemImageName: "waveform.badge.mic") {
-                companionManager.setVoiceTranscriptionProvider(BuddyTranscriptionProviderID.parakeet.rawValue)
+
+            dropdownRow(
+                title: "TTS model ID",
+                subtitle: "Used for POST /v1/audio/speech.",
+                systemImageName: "speaker.wave.2",
+                selection: localAudioTTSModelID,
+                options: localAudioTTSModelOptions,
+                customPrompt: "Custom model ID…",
+                customPlaceholder: AppBundleConfiguration.defaultLocalAudioTTSModelID,
+                isCustomEntry: $isUsingCustomLocalTTSModel,
+                isLoading: isLoadingLocalAudioCatalog,
+                footerNote: localAudioModelFooterNote(hasDiscoveredOptions: !localAudioTTSModelOptions.isEmpty)
+            ) { newValue in
+                localAudioTTSModelID = newValue
+                companionManager.setLocalAudioTTSModelID(newValue)
             }
-        case .notDownloaded, .failed:
-            actionRow(title: "Download selected Parakeet model", systemImageName: "arrow.down.circle") {
-                localSpeechModelManager.downloadSelectedModel()
+
+            dropdownRow(
+                title: "TTS voice (optional)",
+                subtitle: "Pick a preset voice of the local model. \"Model default\" uses the voice built into the model.",
+                systemImageName: "person.wave.2",
+                selection: localAudioTTSVoice,
+                options: localAudioVoiceIDs,
+                emptyOptionTitle: "Model default (no voice)",
+                customPrompt: "Custom voice…",
+                customPlaceholder: "Optional voice name",
+                isCustomEntry: $isUsingCustomLocalTTSVoice
+            ) { newValue in
+                localAudioTTSVoice = newValue
+                companionManager.setLocalAudioTTSVoice(newValue)
             }
-        }
-    }
 
-    private func useLocalListeningRoute() {
-        companionManager.setVoiceTranscriptionProvider(localListeningProviderID.rawValue)
-        if OpenClickyModelCatalog.isSpeechModelID(companionManager.selectedModel) {
-            companionManager.setSelectedModel(OpenClickyModelCatalog.defaultCodexActionsModelID)
-        }
-        if companionManager.selectedTTSProvider == .openAIRealtime {
-            companionManager.setTTSProvider(.microsoftEdge)
-        }
-    }
+            actionRow(
+                title: isTestingLocalTTS ? "Testing TTS..." : "Test TTS",
+                systemImageName: "play.circle"
+            ) {
+                runLocalAudioTTSTest()
+            }
+            .disabled(isTestingLocalTTS)
 
-    private var localListeningProviderID: BuddyTranscriptionProviderID {
-        localSpeechModelManager.isSelectedModelReady ? .parakeet : .appleSpeech
-    }
+            if let localTTSTestMessage {
+                if localTTSTestSucceeded == true {
+                    valueRow(
+                        title: "TTS test succeeded",
+                        subtitle: localTTSTestMessage,
+                        systemImageName: "checkmark.circle"
+                    )
+                } else {
+                    warningRow(
+                        title: "TTS test failed",
+                        subtitle: localTTSTestMessage
+                    )
+                }
+            }
 
-    private var selectedVoiceModelOption: OpenClickyModelOption {
-        OpenClickyModelCatalog.voiceResponseModel(withID: companionManager.selectedModel)
-    }
+            dropdownRow(
+                title: "STT model ID",
+                subtitle: "Used for POST /v1/audio/transcriptions.",
+                systemImageName: "waveform.badge.mic",
+                selection: localAudioSTTModelID,
+                options: localAudioSTTModelOptions,
+                customPrompt: "Custom model ID…",
+                customPlaceholder: AppBundleConfiguration.defaultLocalAudioSTTModelID,
+                isCustomEntry: $isUsingCustomLocalSTTModel,
+                isLoading: isLoadingLocalAudioCatalog,
+                footerNote: localAudioModelFooterNote(hasDiscoveredOptions: !localAudioSTTModelOptions.isEmpty)
+            ) { newValue in
+                localAudioSTTModelID = newValue
+                companionManager.setLocalAudioSTTModelID(newValue)
+            }
 
-    private var isRealtimeVoiceRoute: Bool {
-        OpenClickyModelCatalog.isSpeechModelID(companionManager.selectedModel)
-    }
+            actionRow(
+                title: isTestingLocalSTT ? "Testing STT..." : "Test STT",
+                systemImageName: "waveform"
+            ) {
+                runLocalAudioSTTTest()
+            }
+            .disabled(isTestingLocalSTT)
 
-    private var isDeepgramVoiceAgentRoute: Bool {
-        selectedVoiceModelOption.provider == .deepgram
-    }
-
-    private var isLocalVoiceRoute: Bool {
-        !isRealtimeVoiceRoute
-            && (companionManager.activeProfile.id == OpenClickyProfileCatalog.local.id
-                || companionManager.buddyDictationManager.transcriptionProviderID == BuddyTranscriptionProviderID.parakeet.rawValue
-                || companionManager.buddyDictationManager.transcriptionProviderID == BuddyTranscriptionProviderID.appleSpeech.rawValue)
-            && companionManager.selectedTTSProvider == .microsoftEdge
-    }
-
-    private var shouldShowLocalListeningControls: Bool {
-        isLocalVoiceRoute
-    }
-
-    private var shouldShowTranscriptionProviderControls: Bool {
-        !isRealtimeVoiceRoute && !isDeepgramVoiceAgentRoute
-    }
-
-    private var shouldShowPlaybackProviderControls: Bool {
-        !isRealtimeVoiceRoute && !isDeepgramVoiceAgentRoute
-    }
-
-    private var visibleTranscriptionProviders: [BuddyTranscriptionProviderID] {
-        let providers = BuddyTranscriptionProviderFactory.providerIDsForSelectionGrid()
-        if isLocalVoiceRoute {
-            return providers.filter { provider in
-                switch provider {
-                case .automatic, .parakeet, .appleSpeech:
-                    return true
-                case .assemblyAI, .deepgram, .openAI:
-                    return false
+            if let localSTTTestMessage {
+                if localSTTTestSucceeded == true {
+                    valueRow(
+                        title: "STT test succeeded",
+                        subtitle: localSTTTestMessage,
+                        systemImageName: "checkmark.circle"
+                    )
+                } else {
+                    warningRow(
+                        title: "STT test failed",
+                        subtitle: localSTTTestMessage
+                    )
                 }
             }
         }
-        return providers.filter { $0 != .parakeet }
+        .onAppear {
+            scheduleLocalAudioCatalogRefresh(debounced: false)
+        }
+        .onDisappear {
+            localAudioCatalogRefreshTask?.cancel()
+            localAudioVoicesRefreshTask?.cancel()
+            localAudioCatalogRefreshTask = nil
+            localAudioVoicesRefreshTask = nil
+            isLoadingLocalAudioCatalog = false
+        }
+        .onChange(of: localAudioHost) { _, _ in
+            scheduleLocalAudioCatalogRefresh(debounced: true)
+        }
+        .onChange(of: localAudioPort) { _, _ in
+            scheduleLocalAudioCatalogRefresh(debounced: true)
+        }
+        .onChange(of: localMLXAudioServerController.state.isRunning) { _, isRunning in
+            if isRunning {
+                scheduleLocalAudioCatalogRefresh(debounced: false)
+            }
+        }
+        .onChange(of: localAudioTTSModelID) { _, newModelID in
+            scheduleLocalAudioVoicesRefresh(for: newModelID, debounced: isUsingCustomLocalTTSModel)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            scheduleLocalAudioCatalogRefresh(debounced: false)
+        }
+    }
+
+    private var localAudioTTSModelOptions: [String] {
+        localAudioModelIDs.filter { LocalMLXAudioCatalog.supportsTTS($0) }
+    }
+
+    private var localAudioSTTModelOptions: [String] {
+        localAudioModelIDs.filter { LocalMLXAudioCatalog.supportsSTT($0) }
+    }
+
+    private func localAudioModelFooterNote(hasDiscoveredOptions: Bool) -> String? {
+        guard !isLoadingLocalAudioCatalog, !localAudioCatalogServerReachable else {
+            return nil
+        }
+        if hasDiscoveredOptions {
+            return "Server not reachable — showing downloaded models only."
+        }
+        return "Server not reachable — no downloaded models found."
+    }
+
+    private func scheduleLocalAudioCatalogRefresh(debounced: Bool) {
+        localAudioCatalogRefreshTask?.cancel()
+        localAudioCatalogRefreshTask = Task {
+            if debounced {
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
+            }
+            await refreshLocalAudioCatalog()
+        }
+    }
+
+    private func scheduleLocalAudioVoicesRefresh(for modelID: String, debounced: Bool) {
+        localAudioVoicesRefreshTask?.cancel()
+        localAudioVoicesRefreshTask = Task {
+            if debounced {
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
+            }
+            await refreshLocalAudioVoices(for: modelID)
+        }
+    }
+
+    private func refreshLocalAudioCatalog() async {
+        isLoadingLocalAudioCatalog = true
+        let requestedTTSModelID = localAudioTTSModelID
+        async let modelsResult = LocalMLXAudioCatalog.modelIDs()
+        async let voicesResult = LocalMLXAudioCatalog.voiceIDs(forModel: requestedTTSModelID)
+        let (models, voices) = await (modelsResult, voicesResult)
+        guard !Task.isCancelled else { return }
+        localAudioModelIDs = models.ids
+        localAudioCatalogServerReachable = models.serverReachable
+        if localAudioTTSModelID == requestedTTSModelID {
+            localAudioVoiceIDs = voices
+        }
+        isLoadingLocalAudioCatalog = false
+    }
+
+    private func refreshLocalAudioVoices(for modelID: String) async {
+        let voices = await LocalMLXAudioCatalog.voiceIDs(forModel: modelID)
+        guard !Task.isCancelled else { return }
+        if localAudioTTSModelID == modelID {
+            localAudioVoiceIDs = voices
+        }
+    }
+
+    private func runLocalAudioTTSTest() {
+        guard !isTestingLocalTTS else { return }
+        isTestingLocalTTS = true
+        localTTSTestMessage = nil
+        localTTSTestSucceeded = nil
+        Task {
+            let result = await companionManager.testLocalAudioTTS()
+            await MainActor.run {
+                isTestingLocalTTS = false
+                switch result {
+                case .success(let summary):
+                    localTTSTestSucceeded = true
+                    localTTSTestMessage = summary
+                case .failure(let error):
+                    localTTSTestSucceeded = false
+                    localTTSTestMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func runLocalAudioSTTTest() {
+        guard !isTestingLocalSTT else { return }
+        isTestingLocalSTT = true
+        localSTTTestMessage = nil
+        localSTTTestSucceeded = nil
+        Task {
+            let result = await companionManager.testLocalAudioSTT()
+            await MainActor.run {
+                isTestingLocalSTT = false
+                switch result {
+                case .success(let summary):
+                    localSTTTestSucceeded = true
+                    localSTTTestMessage = summary
+                case .failure(let error):
+                    localSTTTestSucceeded = false
+                    localSTTTestMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private var selectedVoiceModelOption: OpenClickyModelOption {
+        let modelOption = OpenClickyModelCatalog.voiceResponseModel(withID: companionManager.selectedModel)
+        if OpenClickyModelCatalog.isSpeechModelID(modelOption.id) {
+            return OpenClickyModelCatalog.voiceAnalysisModel(withID: modelOption.id)
+        }
+        return modelOption
+    }
+
+    private var isRealtimeVoiceRoute: Bool {
+        false
+    }
+
+    private var isDeepgramVoiceAgentRoute: Bool {
+        false
+    }
+
+    private var isLocalVoiceRoute: Bool {
+        true
+    }
+
+    private var shouldShowLocalListeningControls: Bool {
+        false
+    }
+
+    private var shouldShowTranscriptionProviderControls: Bool {
+        true
+    }
+
+    private var shouldShowPlaybackProviderControls: Bool {
+        true
+    }
+
+    private var visibleTranscriptionProviders: [BuddyTranscriptionProviderID] {
+        BuddyTranscriptionProviderFactory.providerIDsForSelectionGrid()
     }
 
     private var visiblePlaybackProviders: [OpenClickyTTSProvider] {
-        if isLocalVoiceRoute {
-            return [.microsoftEdge]
-        }
-        return OpenClickyTTSProvider.allCases.filter { $0 != .openAIRealtime }
+        [.localMLXAudio]
     }
 
     private var selectedTranscriptionProviderID: BuddyTranscriptionProviderID {
         BuddyTranscriptionProviderID(rawValue: companionManager.buddyDictationManager.transcriptionProviderID)
-            ?? .automatic
+            ?? .localMLXAudio
     }
 
     private var shouldShowOpenAIKey: Bool {
-        !isLocalVoiceRoute
-            && (selectedVoiceModelOption.provider == .openAI
-                || selectedTranscriptionProviderID == .openAI)
+        selectedVoiceModelOption.provider == .openAI
     }
 
     private var shouldShowListeningProviderSecrets: Bool {
-        isDeepgramVoiceAgentRoute
-            || shouldShowAssemblyAIKey
-            || shouldShowDeepgramKey
+        false
     }
 
     private var shouldShowPlaybackProviderSecrets: Bool {
-        shouldShowElevenLabsKey || shouldShowCartesiaKey
+        false
     }
 
     private var shouldShowAssemblyAIKey: Bool {
-        !isRealtimeVoiceRoute
-            && !isLocalVoiceRoute
-            && selectedTranscriptionProviderID == .assemblyAI
+        false
     }
 
     private var shouldShowDeepgramKey: Bool {
-        isDeepgramVoiceAgentRoute
-            || (!isRealtimeVoiceRoute
-                && !isLocalVoiceRoute
-                && (selectedTranscriptionProviderID == .deepgram
-                    || companionManager.selectedTTSProvider == .deepgram))
+        false
     }
 
     private var shouldShowElevenLabsKey: Bool {
-        !isRealtimeVoiceRoute
-            && !isLocalVoiceRoute
-            && companionManager.selectedTTSProvider == .elevenLabs
+        false
     }
 
     private var shouldShowCartesiaKey: Bool {
-        !isRealtimeVoiceRoute
-            && !isLocalVoiceRoute
-            && companionManager.selectedTTSProvider == .cartesia
+        false
     }
 
     private var shouldShowClaudeKey: Bool {
-        !isLocalVoiceRoute
-            && (selectedVoiceModelOption.provider == .anthropic
-                || OpenClickyModelCatalog.computerUseModel(withID: companionManager.selectedComputerUseModel).provider == .anthropic)
+        selectedVoiceModelOption.provider == .anthropic
+            || OpenClickyModelCatalog.computerUseModel(withID: companionManager.selectedComputerUseModel).provider == .anthropic
     }
 
     private var shouldShowCoreProviderKeys: Bool {
         shouldShowOpenAIKey || shouldShowClaudeKey
-    }
-
-    private var advancedVoiceProviderPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            voiceRouteOverview
-
-            settingsGroup("Response voice model") {
-                Text("Pick Realtime when one model should listen and speak live, or use a normal model when OpenClicky should think first and hand the reply to a playback engine.")
-                    .font(appUIFont(size: subtextFontSize, weight: .regular))
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                modelOptionGrid(
-                    options: OpenClickyModelCatalog.responseVoiceModels,
-                    selectedModelID: companionManager.selectedModel,
-                    columns: 3,
-                    select: { companionManager.setSelectedModel($0) }
-                )
-
-                if selectedVoiceModelOption.provider == .openAI,
-                   isRealtimeVoiceRoute {
-                    openAIRealtimeVoicePicker
-                }
-
-                if isDeepgramVoiceAgentRoute {
-                    Text("Deepgram Voice Agent uses one WebSocket for listening, thinking, and speaking; it reuses the Deepgram key configured in Advanced Providers.")
-                        .font(appUIFont(size: subtextFontSize, weight: .regular))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    textFieldRow(
-                        title: "Deepgram voice",
-                        subtitle: "Aura model identifier for the speak stage.",
-                        systemImageName: "person.wave.2",
-                        placeholder: "aura-2-thalia-en",
-                        text: Binding(
-                            get: { userDeepgramTTSVoice },
-                            set: { userDeepgramTTSVoice = $0; companionManager.setDeepgramTTSVoice($0) }
-                        )
-                    )
-                    textFieldRow(
-                        title: "Deepgram think model",
-                        subtitle: "LLM model Deepgram should use inside the Voice Agent.",
-                        systemImageName: "brain.head.profile",
-                        placeholder: "gpt-4o-mini",
-                        text: Binding(
-                            get: { userDeepgramVoiceAgentThinkModel },
-                            set: { userDeepgramVoiceAgentThinkModel = $0; companionManager.setDeepgramVoiceAgentThinkModel($0) }
-                        )
-                    )
-                }
-            }
-
-            if shouldShowTranscriptionProviderControls {
-                settingsGroup(isLocalVoiceRoute ? "Local listening" : "Listening provider") {
-                    valueRow(
-                        title: "Current provider",
-                        subtitle: companionManager.buddyDictationManager.transcriptionProviderDisplayName,
-                        systemImageName: "waveform"
-                    )
-
-                    if let transcriptionError = companionManager.buddyDictationManager.lastErrorMessage,
-                       !transcriptionError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        warningRow(
-                            title: "Transcription error",
-                            subtitle: transcriptionError
-                        )
-                    }
-
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                        ForEach(visibleTranscriptionProviders) { provider in
-                            optionButton(
-                                title: provider.label,
-                                subtitle: provider.subtitle,
-                                isSelected: companionManager.buddyDictationManager.transcriptionProviderID == provider.rawValue,
-                                action: { companionManager.setVoiceTranscriptionProvider(provider.rawValue) }
-                            )
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 12)
-                }
-            } else if isRealtimeVoiceRoute {
-                settingsGroup("Realtime input") {
-                    valueRow(
-                        title: "Current input path",
-                        subtitle: "Realtime owns listening, thinking, and speech output, so separate STT providers are hidden.",
-                        systemImageName: "waveform.badge.mic"
-                    )
-                }
-            }
-
-            if shouldShowPlaybackProviderControls {
-                settingsGroup(isLocalVoiceRoute ? "Local playback" : "Playback") {
-                    Text(isLocalVoiceRoute
-                        ? "Local profile keeps remote playback providers hidden. Microsoft Edge voice is the lightweight default."
-                        : "Choose the separate TTS provider used when a normal text model generates OpenClicky's reply.")
-                        .font(appUIFont(size: subtextFontSize, weight: .regular))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 14)
-                        .padding(.top, 11)
-
-                    if visiblePlaybackProviders.count > 1 {
-                        Picker("Playback engine", selection: Binding(
-                            get: { companionManager.selectedTTSProvider },
-                            set: { companionManager.setTTSProvider($0) }
-                        )) {
-                            ForEach(visiblePlaybackProviders) { provider in
-                                Text(provider.displayName).tag(provider)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
-                    }
-
-                    switch companionManager.selectedTTSProvider {
-                case .openAIRealtime:
-                    EmptyView()
-                case .elevenLabs:
-                    textFieldRow(
-                        title: "ElevenLabs voice ID",
-                        subtitle: "Optional custom voice override.",
-                        systemImageName: "person.wave.2",
-                        placeholder: "Voice ID",
-                        text: Binding(
-                            get: { userElevenLabsVoiceID },
-                            set: { userElevenLabsVoiceID = $0; companionManager.setElevenLabsVoiceID($0) }
-                        )
-                    )
-                case .cartesia:
-                    textFieldRow(
-                        title: "Cartesia voice ID",
-                        subtitle: "Optional custom voice override.",
-                        systemImageName: "person.wave.2",
-                        placeholder: "Voice ID",
-                        text: Binding(
-                            get: { userCartesiaVoiceID },
-                            set: { userCartesiaVoiceID = $0; companionManager.setCartesiaVoiceID($0) }
-                        )
-                    )
-                case .deepgram:
-                    Text("Deepgram TTS reuses the Deepgram API key configured in Advanced Providers.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
-                    textFieldRow(
-                        title: "Deepgram TTS voice",
-                        subtitle: "Aura model identifier — e.g. aura-2-thalia-en, aura-2-orion-en, aura-2-luna-en.",
-                        systemImageName: "person.wave.2",
-                        placeholder: "aura-2-thalia-en",
-                        text: Binding(
-                            get: { userDeepgramTTSVoice },
-                            set: { userDeepgramTTSVoice = $0; companionManager.setDeepgramTTSVoice($0) }
-                        )
-                    )
-                case .microsoftEdge:
-                    Text("Microsoft Edge voices are the free online Read Aloud voices and do not need an API key.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
-
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2), spacing: 8) {
-                        ForEach(MicrosoftEdgeVoiceOption.recommended) { voice in
-                            optionButton(
-                                title: voice.label,
-                                subtitle: voice.subtitle,
-                                isSelected: AppBundleConfiguration.microsoftEdgeVoiceID() == voice.id,
-                                action: {
-                                    userMicrosoftEdgeVoiceID = voice.id
-                                    companionManager.setMicrosoftEdgeVoiceID(voice.id)
-                                }
-                            )
-                        }
-                    }
-                    .padding(.horizontal, 4)
-
-                    textFieldRow(
-                        title: "Microsoft Edge voice ID",
-                        subtitle: "Optional override for any Edge voice, e.g. en-US-AriaNeural.",
-                        systemImageName: "person.wave.2",
-                        placeholder: "en-US-EmmaMultilingualNeural",
-                        text: Binding(
-                            get: { userMicrosoftEdgeVoiceID },
-                            set: { userMicrosoftEdgeVoiceID = $0; companionManager.setMicrosoftEdgeVoiceID($0) }
-                        )
-                    )
-                    }
-                }
-            }
-        }
     }
 
     private var voiceRouteOverview: some View {
@@ -1256,9 +1267,7 @@ struct OpenClickySettingsView: View {
             LazyVGrid(columns: settingsOptionColumns(3), spacing: 8) {
                 voiceRouteStep(
                     title: "Listen",
-                    value: OpenClickyModelCatalog.isSpeechModelID(companionManager.selectedModel)
-                        ? "Realtime audio"
-                        : companionManager.buddyDictationManager.transcriptionProviderDisplayName,
+                    value: companionManager.buddyDictationManager.transcriptionProviderDisplayName,
                     systemImageName: "mic"
                 )
                 voiceRouteStep(
@@ -1268,9 +1277,7 @@ struct OpenClickySettingsView: View {
                 )
                 voiceRouteStep(
                     title: "Speak",
-                    value: OpenClickyModelCatalog.isSpeechModelID(companionManager.selectedModel)
-                        ? "Realtime voice"
-                        : companionManager.selectedTTSProvider.displayName,
+                    value: companionManager.selectedTTSProvider.displayName,
                     systemImageName: "speaker.wave.2"
                 )
             }
@@ -1279,8 +1286,12 @@ struct OpenClickySettingsView: View {
     }
 
     private var selectedResponseVoiceModelLabel: String {
-        OpenClickyModelCatalog.responseVoiceModels.first { $0.id == companionManager.selectedModel }?.label
-            ?? companionManager.selectedModel
+        let resolvedID = companionManager.resolvedVoiceResponseModelID(for: companionManager.selectedModel)
+        if resolvedID != companionManager.selectedModel {
+            return resolvedID
+        }
+        return OpenClickyModelCatalog.responseVoiceModels.first { $0.id == resolvedID }?.label
+            ?? resolvedID
     }
 
     private var openAIRealtimeVoiceSelection: Binding<String> {
@@ -1314,188 +1325,29 @@ struct OpenClickySettingsView: View {
         .padding(.vertical, 11)
     }
 
-    private var advancedProvidersPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            advancedVoiceProviderPanel
-
-            if shouldShowCoreProviderKeys {
-                settingsGroup("Core provider keys") {
-                    if shouldShowOpenAIKey {
-                        secureFieldRow(
-                            title: "Codex/OpenAI API key",
-                            subtitle: "Used by the selected OpenAI voice route or Whisper listening provider when a key is needed.",
-                            systemImageName: "key",
-                            placeholder: "OpenAI key",
-                            text: Binding(
-                                get: { userCodexAgentAPIKey },
-                                set: { userCodexAgentAPIKey = $0; companionManager.setCodexAgentAPIKey($0) }
-                            )
-                        )
-                    }
-
-                    if shouldShowClaudeKey {
-                        secureFieldRow(
-                            title: "Anthropic API key",
-                            subtitle: "Optional key for the selected Claude voice or pointing provider.",
-                            systemImageName: "key",
-                            placeholder: "Anthropic key",
-                            text: Binding(
-                                get: { userAnthropicAPIKey },
-                                set: { userAnthropicAPIKey = $0; companionManager.setAnthropicAPIKey($0) }
-                            )
-                        )
-                    }
-                }
-            } else if isLocalVoiceRoute {
-                settingsGroup("Current provider keys") {
-                    valueRow(
-                        title: "No cloud voice keys needed",
-                        subtitle: "Local voice uses Parakeet or Apple Speech for listening and Microsoft Edge playback, so remote provider keys stay hidden until you choose a remote route.",
-                        systemImageName: "checkmark.shield"
-                    )
-                }
-            }
-
-            settingsGroup("Hosted endpoints") {
-                valueRow(
-                    title: "Agent Mode provider",
-                    subtitle: codexAgentEndpointSummary,
-                    systemImageName: "network"
-                )
-
-                textFieldRow(
-                    title: "OpenAI-compatible base URL",
-                    subtitle: "Optional endpoint for Agent Mode and Codex-compatible hosted or local servers. Leave empty for OpenAI/ChatGPT auth.",
-                    systemImageName: "link",
-                    placeholder: "https://api.openai.com/v1 or http://127.0.0.1:8000",
-                    text: Binding(
-                        get: { codexAgentBaseURL },
-                        set: { codexAgentBaseURL = $0 }
-                    )
-                )
-
-                actionRow(title: "Sync Agent Mode provider config", systemImageName: "arrow.clockwise") {
-                    syncCodexProviderSettings()
-                }
-
-                valueRow(
-                    title: "Config sync",
-                    subtitle: codexConfigSyncMessage,
-                    systemImageName: "doc.text"
-                )
-            }
-
-            if shouldShowLocalListeningControls {
-                detailedLocalListeningGroup
-            }
-
-            if shouldShowListeningProviderSecrets {
-                settingsGroup("Listening provider keys") {
-                    if shouldShowAssemblyAIKey {
-                        secureFieldRow(
-                            title: "AssemblyAI listening key",
-                            subtitle: "Used by the selected AssemblyAI streaming transcription provider.",
-                            systemImageName: "key",
-                            placeholder: "AssemblyAI key",
-                            text: Binding(
-                                get: { userAssemblyAIAPIKey },
-                                set: { userAssemblyAIAPIKey = $0; companionManager.setAssemblyAIAPIKey($0) }
-                            )
-                        )
-                    }
-
-                    if shouldShowDeepgramKey {
-                        secureFieldRow(
-                            title: "Deepgram key",
-                            subtitle: "Used by the selected Deepgram listening, Aura TTS, or Voice Agent route.",
-                            systemImageName: "key",
-                            placeholder: "Deepgram key",
-                            text: Binding(
-                                get: { userDeepgramAPIKey },
-                                set: { userDeepgramAPIKey = $0; companionManager.setDeepgramAPIKey($0) }
-                            )
-                        )
-                    }
-                }
-            }
-
-            if shouldShowPlaybackProviderSecrets {
-                settingsGroup("Playback provider keys") {
-                    if shouldShowElevenLabsKey {
-                        secureFieldRow(
-                            title: "ElevenLabs API key",
-                            subtitle: "Used for spoken OpenClicky replies when ElevenLabs is selected.",
-                            systemImageName: "key",
-                            placeholder: "ElevenLabs key",
-                            text: Binding(
-                                get: { userElevenLabsAPIKey },
-                                set: { userElevenLabsAPIKey = $0; companionManager.setElevenLabsAPIKey($0) }
-                            )
-                        )
-                    }
-
-                    if shouldShowCartesiaKey {
-                        secureFieldRow(
-                            title: "Cartesia API key",
-                            subtitle: "Used for spoken OpenClicky replies when Cartesia is selected.",
-                            systemImageName: "key",
-                            placeholder: "Cartesia key",
-                            text: Binding(
-                                get: { userCartesiaAPIKey },
-                                set: { userCartesiaAPIKey = $0; companionManager.setCartesiaAPIKey($0) }
-                            )
-                        )
-                    }
-                }
-            }
-
-            settingsGroup("Agent Mode Model") {
-                modelOptionGrid(
-                    options: OpenClickyModelCatalog.codexActionsModels,
-                    selectedModelID: session.model,
-                    select: { session.setModel($0) }
-                )
-
-                textFieldRow(
-                    title: "Working directory",
-                    subtitle: "Default folder used by new agent turns.",
-                    systemImageName: "folder",
-                    placeholder: FileManager.default.homeDirectoryForCurrentUser.path,
-                    text: Binding(
-                        get: { session.workingDirectoryPath },
-                        set: { newValue in
-                            session.workingDirectoryPath = newValue
-                            UserDefaults.standard.set(newValue, forKey: "clickyCodexWorkingDirectory")
-                        }
-                    ),
-                    openPath: { session.workingDirectoryPath }
-                )
-            }
-
-            settingsGroup("Agent dock position") {
-                AgentParkingPositionPicker(
-                    selection: Binding(
-                        get: { companionManager.agentParkingPosition },
-                        set: { companionManager.setAgentParkingPosition($0) }
-                    ),
-                    calibrationChanged: { position, offset in
-                        companionManager.setAgentParkingCalibrationOffset(offset, for: position)
-                    }
-                )
-                .padding(.horizontal, 4)
-                .padding(.vertical, 10)
-            }
-
-            settingsGroup("Agent tools") {
-                actionRow(title: "Warm up Agent Mode", systemImageName: "bolt") {
-                    companionManager.warmUpCodexAgentMode()
-                }
-            }
-        }
+    private var isAppleVoiceModelActive: Bool {
+        OpenClickyModelCatalog.voiceResponseModel(withID: companionManager.selectedModel).id
+            == OpenClickyModelCatalog.appleFoundationModelID
     }
 
-    private var superAdvancedPanel: some View {
+    private var modelsPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
+            settingsGroup("Voice response model") {
+                valueRow(
+                    title: "Apple On-Device",
+                    subtitle: isAppleVoiceModelActive
+                        ? "Active. Listening, thinking, and speech run on this Mac."
+                        : "Cloud voice models are removed from this build. Choose Apple On-Device to keep replies on-device.",
+                    systemImageName: isAppleVoiceModelActive ? "checkmark.circle" : "exclamationmark.triangle"
+                )
+
+                if !isAppleVoiceModelActive {
+                    actionRow(title: "Use Apple On-Device", systemImageName: "cpu") {
+                        companionManager.setSelectedModel(OpenClickyModelCatalog.appleFoundationModelID)
+                    }
+                }
+            }
+
             settingsGroup("Local inference runtime") {
                 valueRow(
                     title: "OpenClicky local endpoint",
@@ -1517,13 +1369,18 @@ struct OpenClickySettingsView: View {
     private var codexAgentEndpointSummary: String {
         let trimmed = codexAgentBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return "Default OpenAI endpoint. Codex uses ChatGPT sign-in unless an OpenAI key is configured."
+            return "Default OpenAI endpoint (model: \(session.resolvedModel)). Codex uses ChatGPT sign-in unless an OpenAI key is configured."
         }
         guard let url = ClickyCodexBackend.validatedWorkerBaseURL(trimmed) else {
             return "Enter a full http:// or https:// URL before syncing. Agent Mode keeps the previous valid provider config until then."
         }
         let endpoint = ClickyCodexConfigTemplate(workerBaseURL: url).openAICompatibleEndpoint.absoluteString
-        return "Custom OpenAI-compatible endpoint to apply on sync: \(endpoint)"
+        let resolvedModel = ClickyCodexBackend.resolvedModelID(
+            for: session.model,
+            workerBaseURL: url,
+            customModelID: customProviderModelID
+        )
+        return "Custom OpenAI-compatible endpoint to apply on sync: \(endpoint) (model: \(resolvedModel))"
     }
 
     private var localModelInstallsGroup: some View {
@@ -1682,6 +1539,13 @@ struct OpenClickySettingsView: View {
         }
     }
 
+    private var systemPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            permissionsPanel
+            connectionsPanel
+        }
+    }
+
     private var permissionsPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
             settingsGroup("Core permissions") {
@@ -1698,7 +1562,8 @@ struct OpenClickySettingsView: View {
                 permissionRow(
                     title: "Screen Content",
                     isGranted: companionManager.hasScreenContentPermission,
-                    settingsURL: URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
+                    actionTitle: "Grant",
+                    action: { companionManager.requestScreenContentPermission() }
                 )
                 permissionRow(
                     title: "Microphone",
@@ -1812,14 +1677,6 @@ struct OpenClickySettingsView: View {
 
     private var computerUsePanel: some View {
         VStack(alignment: .leading, spacing: 14) {
-            settingsGroup("Screen pointing model") {
-                modelOptionGrid(
-                    options: OpenClickyModelCatalog.computerUseModels,
-                    selectedModelID: companionManager.selectedComputerUseModel,
-                    select: { companionManager.setSelectedComputerUseModel($0) }
-                )
-            }
-
             settingsGroup("Computer use backend") {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                     ForEach(OpenClickyComputerUseBackendID.allCases) { backend in
@@ -2084,7 +1941,7 @@ struct OpenClickySettingsView: View {
 
             settingsGroup("App") {
                 actionRow(title: "Quit OpenClicky", systemImageName: "power", role: .destructive) {
-                    NSApp.terminate(nil)
+                    CompanionAppDelegate.requestRealQuit(reason: "settings_quit_button")
                 }
             }
         }
@@ -2126,11 +1983,58 @@ struct OpenClickySettingsView: View {
     }
 
     private var agentsPanel: some View {
-        OpenClickyAgentsSettingsSection(companion: companionManager)
-    }
+        VStack(alignment: .leading, spacing: 14) {
+            settingsGroup("Agent Mode") {
+                valueRow(
+                    title: "Active model",
+                    subtitle: session.resolvedModel,
+                    systemImageName: "cpu"
+                )
 
-    private var automationsPanel: some View {
-        OpenClickyAutomationsSettingsSection(companion: companionManager)
+                valueRow(
+                    title: "Endpoint",
+                    subtitle: codexAgentEndpointSummary,
+                    systemImageName: "network"
+                )
+
+                textFieldRow(
+                    title: "Working directory",
+                    subtitle: "Default folder used by new agent turns.",
+                    systemImageName: "folder",
+                    placeholder: FileManager.default.homeDirectoryForCurrentUser.path,
+                    text: Binding(
+                        get: { session.workingDirectoryPath },
+                        set: { newValue in
+                            session.workingDirectoryPath = newValue
+                            UserDefaults.standard.set(newValue, forKey: "clickyCodexWorkingDirectory")
+                        }
+                    ),
+                    openPath: { session.workingDirectoryPath }
+                )
+
+                actionRow(title: "Warm up Agent Mode", systemImageName: "bolt") {
+                    companionManager.warmUpCodexAgentMode()
+                }
+            }
+
+            settingsGroup("Agent dock position") {
+                AgentParkingPositionPicker(
+                    selection: Binding(
+                        get: { companionManager.agentParkingPosition },
+                        set: { companionManager.setAgentParkingPosition($0) }
+                    ),
+                    calibrationChanged: { position, offset in
+                        companionManager.setAgentParkingCalibrationOffset(offset, for: position)
+                    }
+                )
+                .padding(.horizontal, 4)
+                .padding(.vertical, 10)
+            }
+
+            OpenClickyAgentsSettingsSection(companion: companionManager)
+
+            OpenClickyAutomationsSettingsSection(companion: companionManager)
+        }
     }
 
     private var mcpCuaDriverEffectiveCommand: String {
@@ -2174,15 +2078,11 @@ struct OpenClickySettingsView: View {
         return url
     }
 
-    private func applyCodexAgentBaseURLToSessions(_ url: URL) {
-        companionManager.codexAgentSessions.forEach { $0.setWorkerBaseURL(url) }
-    }
-
     private func settingsCodexHomeManager() -> CodexHomeManager {
         CodexHomeManager(
             applicationSupportDirectory: companionManager.codexHomeManager.applicationSupportDirectory,
             workerBaseURL: ClickyCodexBackend.configuredWorkerBaseURL(),
-            model: session.model,
+            model: session.resolvedModel,
             reasoningEffort: UserDefaults.standard.string(forKey: "clickyCodexReasoningEffort") ?? "medium"
         )
     }
@@ -2190,10 +2090,12 @@ struct OpenClickySettingsView: View {
     private func syncCodexProviderSettings() {
         do {
             let workerBaseURL = try commitCodexAgentBaseURLDraft()
-            applyCodexAgentBaseURLToSessions(workerBaseURL)
+            companionManager.setCustomProviderModelID(customProviderModelID)
+            customProviderModelID = companionManager.customProviderModelID
+            companionManager.refreshCustomProviderConfiguration(workerBaseURL: workerBaseURL)
             let configFile = try session.syncProviderConfigurationFromCurrentSettings()
             let endpoint = ClickyCodexConfigTemplate(workerBaseURL: workerBaseURL).openAICompatibleEndpoint.absoluteString
-            codexConfigSyncMessage = "Synced provider config to \(configFile.path). Agent Mode will use \(endpoint) on the next session start."
+            codexConfigSyncMessage = "Synced provider config to \(configFile.path). Agent Mode will use \(endpoint) with model \(session.resolvedModel) on the next session start."
         } catch OpenClickySettingsValidationError.invalidAgentBaseURL {
             codexConfigSyncMessage = "Could not sync provider config: enter a full http:// or https:// URL with a host. Saved endpoint unchanged."
         } catch {
@@ -2446,6 +2348,114 @@ struct OpenClickySettingsView: View {
         }
     }
 
+    private func dropdownRow(
+        title: String,
+        subtitle: String,
+        systemImageName: String,
+        selection: String,
+        options: [String],
+        emptyOptionTitle: String? = nil,
+        customPrompt: String,
+        customPlaceholder: String,
+        isCustomEntry: Binding<Bool>,
+        isLoading: Bool = false,
+        footerNote: String? = nil,
+        onSelect: @escaping (String) -> Void
+    ) -> some View {
+        let trimmedSelection = selection.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedOptions = normalizedDropdownOptions(options, including: trimmedSelection)
+        let pickerSelection = Binding<String>(
+            get: { trimmedSelection },
+            set: { newValue in
+                if newValue == Self.localAudioCustomEntrySentinel {
+                    isCustomEntry.wrappedValue = true
+                } else {
+                    onSelect(newValue)
+                }
+            }
+        )
+
+        return editableFieldRow(title: title, subtitle: subtitle, systemImageName: systemImageName) {
+            VStack(alignment: .leading, spacing: 6) {
+                if isCustomEntry.wrappedValue {
+                    HStack(spacing: 8) {
+                        TextField(
+                            customPlaceholder,
+                            text: Binding(
+                                get: { selection },
+                                set: { onSelect($0) }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(appUIFont(size: max(11, bodyFontSize - 1), weight: .regular))
+
+                        Button("Show list") {
+                            isCustomEntry.wrappedValue = false
+                        }
+                        .controlSize(.small)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Picker("", selection: pickerSelection) {
+                            if let emptyOptionTitle {
+                                Text(emptyOptionTitle).tag("")
+                                if !resolvedOptions.isEmpty {
+                                    Divider()
+                                }
+                            } else if trimmedSelection.isEmpty {
+                                Text(customPlaceholder).tag("")
+                            }
+
+                            ForEach(resolvedOptions, id: \.self) { option in
+                                Text(option).tag(option)
+                            }
+
+                            Divider()
+                            Text(customPrompt).tag(Self.localAudioCustomEntrySentinel)
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .font(appUIFont(size: max(11, bodyFontSize - 1), weight: .regular))
+
+                        if isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                if let footerNote, !footerNote.isEmpty {
+                    Text(footerNote)
+                        .font(appUIFont(size: subtextFontSize, weight: .regular))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func normalizedDropdownOptions(_ options: [String], including currentValue: String) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in options + [currentValue] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed != Self.localAudioCustomEntrySentinel,
+                  seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result.sorted { lhs, rhs in
+            let comparison = lhs.localizedCaseInsensitiveCompare(rhs)
+            if comparison == .orderedSame {
+                return lhs < rhs
+            }
+            return comparison == .orderedAscending
+        }
+    }
+
     private func secureFieldRow(title: String, subtitle: String, systemImageName: String, placeholder: String, text: Binding<String>) -> some View {
         editableFieldRow(title: title, subtitle: subtitle, systemImageName: systemImageName) {
             SecureField(placeholder, text: text)
@@ -2536,16 +2546,31 @@ struct OpenClickySettingsView: View {
         }
     }
 
-    private func permissionRow(title: String, isGranted: Bool, settingsURL: URL) -> some View {
+    private func permissionRow(
+        title: String,
+        isGranted: Bool,
+        settingsURL: URL? = nil,
+        actionTitle: String = "Open Settings",
+        action: (() -> Void)? = nil
+    ) -> some View {
         permissionRow(
             title: title,
             statusText: isGranted ? "Granted" : "Needs permission",
             isGranted: isGranted,
-            settingsURL: settingsURL
+            settingsURL: settingsURL,
+            actionTitle: actionTitle,
+            action: action
         )
     }
 
-    private func permissionRow(title: String, statusText: String, isGranted: Bool, settingsURL: URL) -> some View {
+    private func permissionRow(
+        title: String,
+        statusText: String,
+        isGranted: Bool,
+        settingsURL: URL? = nil,
+        actionTitle: String = "Open Settings",
+        action: (() -> Void)? = nil
+    ) -> some View {
         HStack(spacing: 12) {
             rowIcon(isGranted ? "checkmark.circle" : "exclamationmark.triangle")
                 .foregroundColor(isGranted ? .green : .orange)
@@ -2556,8 +2581,12 @@ struct OpenClickySettingsView: View {
                     .foregroundColor(.secondary)
             }
             Spacer()
-            Button("Open Settings") {
-                NSWorkspace.shared.open(settingsURL)
+            Button(actionTitle) {
+                if let action {
+                    action()
+                } else if let settingsURL {
+                    NSWorkspace.shared.open(settingsURL)
+                }
             }
             .controlSize(.small)
         }

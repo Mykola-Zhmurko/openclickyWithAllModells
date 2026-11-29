@@ -130,6 +130,13 @@ final class OpenClickyLocalInferenceRuntimeManager: ObservableObject {
     }
 
     func start(model: OpenClickyLocalModel) {
+        // Enforce one local Python model server at a time (chat endpoint XOR mlx-audio).
+        let mlxAudioController = LocalMLXAudioServerController.shared
+        if mlxAudioController.state.isRunning || mlxAudioController.state.isStarting {
+            mlxAudioController.stop(reason: "chat_endpoint_started")
+            print("[OpenClickyLocalInference] Stopped local mlx-audio server: only one local model server is allowed.")
+        }
+
         let status = OpenClickyLocalModelStore.status(for: model, fileManager: fileManager)
         guard status.state.isInstalled else {
             state = OpenClickyLocalInferenceRuntimeState(

@@ -170,7 +170,7 @@ struct ChatHeaderBar: View {
   }
 
   private var currentModelLabel: String {
-    let id = session.model
+    let id = session.resolvedModel
     if let match = (appleOptions + claudeOptions + codexOptions).first(where: { $0.id == id }) {
       return match.label
     }

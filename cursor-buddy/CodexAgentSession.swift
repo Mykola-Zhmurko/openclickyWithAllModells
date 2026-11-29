@@ -248,6 +248,9 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
     @Published var model: String = OpenClickyModelCatalog.codexActionsModel(
         withID: UserDefaults.standard.string(forKey: "clickyCodexModel") ?? OpenClickyModelCatalog.defaultCodexActionsModelID
     ).id
+    var resolvedModel: String {
+        ClickyCodexBackend.resolvedModelID(for: model, workerBaseURL: homeManager.workerBaseURL)
+    }
     /// Optional specialist-agent system context (soul/instructions/memory)
     /// prepended to the developer instructions when this session is launched
     /// under a specialist agent. Empty for default sessions.
@@ -675,13 +678,21 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
     }
 
     func setWorkerBaseURL(_ url: URL) {
+        objectWillChange.send()
         homeManager.workerBaseURL = url
+        homeManager.model = resolvedModel
+    }
+
+    func refreshCustomProviderModel() {
+        objectWillChange.send()
+        homeManager.model = resolvedModel
     }
 
     @discardableResult
     func syncProviderConfigurationFromCurrentSettings() throws -> URL {
+        objectWillChange.send()
         homeManager.workerBaseURL = ClickyCodexBackend.configuredWorkerBaseURL()
-        homeManager.model = model
+        homeManager.model = resolvedModel
         homeManager.reasoningEffort = UserDefaults.standard.string(forKey: "clickyCodexReasoningEffort") ?? homeManager.reasoningEffort
         return try homeManager.writeCodexConfigFromSettings()
     }
@@ -725,6 +736,7 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
                 UserDefaults.standard.set(workingDirectoryPath, forKey: "clickyCodexWorkingDirectory")
             }
 
+            let effectiveModel = resolvedModel
             try requireCurrentRun(generation)
             _ = try await processManager.sendRequest(method: "turn/start", params: [
                 "threadId": activeThreadID,
@@ -736,7 +748,7 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
                 "cwd": workingDirectoryPath,
                 "approvalPolicy": executionApprovalPolicy,
                 "sandbox": executionSandboxMode,
-                "model": model,
+                "model": effectiveModel,
                 "effort": homeManager.reasoningEffort,
                 "config": [
                     "approval_policy": executionApprovalPolicy,
@@ -753,13 +765,18 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
                 return
             }
 
+            let effectiveModel = resolvedModel
+            let fallbackModel = ClickyCodexBackend.resolvedModelID(
+                for: Self.codexRuntimeCompatibilityFallbackModel,
+                workerBaseURL: homeManager.workerBaseURL
+            )
             if !didRetryCompatibilityFallback,
                Self.shouldRetryWithCompatibilityFallback(text),
-               model != Self.codexRuntimeCompatibilityFallbackModel {
-                let requestedModel = model
+               effectiveModel != fallbackModel {
+                let requestedModel = effectiveModel
                 entries.append(CodexTranscriptEntry(
                     role: .system,
-                    text: "Codex rejected \(requestedModel) with this runtime, so OpenClicky is retrying with \(Self.codexRuntimeCompatibilityFallbackModel)."
+                    text: "Codex rejected \(requestedModel) with this runtime, so OpenClicky is retrying with \(fallbackModel)."
                 ))
                 applyModel(Self.codexRuntimeCompatibilityFallbackModel)
                 restartProcessForCompatibilityFallback()
@@ -776,7 +793,7 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
 
     private func applyModel(_ resolvedModel: String) {
         model = resolvedModel
-        homeManager.model = resolvedModel
+        homeManager.model = self.resolvedModel
         UserDefaults.standard.set(resolvedModel, forKey: "clickyCodexModel")
     }
 
@@ -867,7 +884,8 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
         let processManager = self.processManager
         let applicationSupportDirectory = homeManager.applicationSupportDirectory
         let workerBaseURL = homeManager.workerBaseURL
-        let model = homeManager.model
+        let effectiveModel = ClickyCodexBackend.resolvedModelID(for: model, workerBaseURL: workerBaseURL)
+        homeManager.model = effectiveModel
         let reasoningEffort = homeManager.reasoningEffort
         let modelProviderID = homeManager.modelProviderID
 
@@ -875,7 +893,7 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
             let hm = CodexHomeManager(
                 applicationSupportDirectory: applicationSupportDirectory,
                 workerBaseURL: workerBaseURL,
-                model: model,
+                model: effectiveModel,
                 reasoningEffort: reasoningEffort
             )
             return try hm.prepare(bundle: .main)
@@ -934,7 +952,7 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
         let threadStart: [String: Any]
         do {
             threadStart = try await processManager.sendRequest(method: "thread/start", params: [
-                "model": model,
+                "model": effectiveModel,
                 "modelProvider": modelProviderID,
                 "cwd": workingDirectoryPath,
                 "approvalPolicy": executionApprovalPolicy,
@@ -953,12 +971,16 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
         } catch {
             try requireCurrentRun(generation)
             let text = Self.userFacingErrorMessage(from: error.localizedDescription)
+            let fallbackModel = ClickyCodexBackend.resolvedModelID(
+                for: Self.codexRuntimeCompatibilityFallbackModel,
+                workerBaseURL: workerBaseURL
+            )
             if Self.shouldRetryWithCompatibilityFallback(text),
-               model != Self.codexRuntimeCompatibilityFallbackModel {
-                let requestedModel = model
+               effectiveModel != fallbackModel {
+                let requestedModel = effectiveModel
                 entries.append(CodexTranscriptEntry(
                     role: .system,
-                    text: "Codex rejected \(requestedModel) during startup with this runtime, so OpenClicky is retrying with \(Self.codexRuntimeCompatibilityFallbackModel)."
+                    text: "Codex rejected \(requestedModel) during startup with this runtime, so OpenClicky is retrying with \(fallbackModel)."
                 ))
                 applyModel(Self.codexRuntimeCompatibilityFallbackModel)
                 restartProcessForCompatibilityFallback()
@@ -1963,7 +1985,8 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
         }
 
         if let openAIAPIKey = AppBundleConfiguration.openAIAPIKey() {
-            let fastOpenAIModel = "gpt-5.6-luna"
+            let endpoint = OpenAIEndpointResolver.resolve(modelID: "gpt-5.6-luna")
+            let fastOpenAIModel = endpoint.modelID
             do {
                 let api = OpenAIAPI(
                     apiKey: openAIAPIKey,
@@ -1983,6 +2006,7 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
                         fields: [
                             "provider": "openai",
                             "model": fastOpenAIModel,
+                            "url": endpoint.responsesURL.absoluteString,
                             "durationMs": Int((duration * 1000).rounded()),
                             "title": title
                         ]
@@ -1997,6 +2021,7 @@ final class CodexAgentSession: ObservableObject, Identifiable, BrowserWorkspaceA
                     fields: [
                         "provider": "openai",
                         "model": fastOpenAIModel,
+                        "url": endpoint.responsesURL.absoluteString,
                         "error": error.localizedDescription
                     ]
                 )

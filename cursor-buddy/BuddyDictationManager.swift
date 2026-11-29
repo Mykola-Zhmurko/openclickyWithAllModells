@@ -233,7 +233,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     )
     @Published private(set) var microphoneButtonRecordingStartedAt: Date?
     @Published private(set) var transcriptionProviderDisplayName = ""
-    @Published private(set) var transcriptionProviderID = BuddyTranscriptionProviderID.automatic.rawValue
+    @Published private(set) var transcriptionProviderID = BuddyTranscriptionProviderID.localMLXAudio.rawValue
     @Published var lastErrorMessage: String?
     @Published private(set) var currentPermissionProblem: BuddyDictationPermissionProblem?
 
@@ -264,7 +264,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     }
 
     private var transcriptionProvider: any BuddyTranscriptionProvider
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine: AVAudioEngine?
     private var hasInstalledInputTap = false
     private var activeTranscriptionSession: (any BuddyStreamingTranscriptionSession)?
     private var activeStartSource: BuddyDictationStartSource?
@@ -288,6 +288,12 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     /// Timestamp of the last completed permission request, used to debounce
     /// rapid follow-up requests that arrive before macOS updates its cache.
     private var lastPermissionRequestCompletedAt: Date?
+    /// Watchdog state: a shortcut session flag left set without recording or
+    /// finalizing would silently block every later typed or voice input.
+    private static let staleShortcutSessionTimeout: TimeInterval = 20
+    private var shortcutSessionWatchdogTimer: Timer?
+    private var staleShortcutSessionSince: Date?
+    private var lastStartRequestedAt: Date?
 
     override init() {
         let selection = BuddyTranscriptionProviderFactory.currentProviderSelection()
@@ -302,6 +308,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         self.transcriptionProviderID = selection.displayedProviderID.rawValue
         self.transcriptionProviderDisplayName = selection.provider.displayName
         super.init()
+        startShortcutSessionWatchdog()
     }
 
     func setTranscriptionProvider(_ providerID: String) {
@@ -324,10 +331,21 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         transcriptionProviderDisplayName = selection.provider.displayName
     }
 
-    private func refreshAutomaticTranscriptionProviderIfNeeded() {
-        guard transcriptionProviderID == BuddyTranscriptionProviderID.automatic.rawValue else { return }
+    func refreshTranscriptionProvider() {
+        guard !isDictationInProgress else { return }
         let selection = BuddyTranscriptionProviderFactory.providerSelection(
-            preferredProviderID: BuddyTranscriptionProviderID.automatic.rawValue
+            preferredProviderID: transcriptionProviderID
+        )
+        transcriptionProviderID = selection.displayedProviderID.rawValue
+        transcriptionProvider = selection.provider
+        transcriptionProviderDisplayName = selection.provider.displayName
+    }
+
+    private func refreshAutomaticTranscriptionProviderIfNeeded() {
+        guard transcriptionProviderID == BuddyTranscriptionProviderID.automatic.rawValue
+            || !transcriptionProvider.isConfigured else { return }
+        let selection = BuddyTranscriptionProviderFactory.providerSelection(
+            preferredProviderID: transcriptionProviderID
         )
         transcriptionProviderID = selection.displayedProviderID.rawValue
         transcriptionProvider = selection.provider
@@ -447,7 +465,9 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         shouldAutomaticallySubmitFinalDraftOnStop: Bool,
         onWillStartRecording: (() -> Void)?
     ) async {
+        lastStartRequestedAt = Date()
         guard !isDictationInProgress else {
+            logVoiceStart(startSource, result: "blocked:busy")
             OpenClickyMessageLogStore.shared.append(
                 lane: "voice",
                 direction: "internal",
@@ -480,6 +500,27 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         let startRequestIdentifier = UUID()
         pendingStartRequestIdentifier = startRequestIdentifier
 
+        refreshAutomaticTranscriptionProviderIfNeeded()
+        lastErrorMessage = nil
+        currentPermissionProblem = nil
+
+        if OpenAIEndpointResolver.usesCustomBaseURL() && !transcriptionProvider.isConfigured {
+            let message = transcriptionProvider.unavailableExplanation
+                ?? BuddyTranscriptionProviderFactory.customEndpointMissingLocalSTTMessage
+            lastErrorMessage = message
+            print("BuddyDictationManager: no local STT provider available for custom endpoint")
+            logVoiceStart(startSource, result: "blocked:provider_not_configured")
+            logDictationEvent(
+                "voice.dictation.unavailable_custom_endpoint",
+                fields: [
+                    "source": String(describing: startSource),
+                    "url": OpenAIEndpointResolver.effectiveBaseURL().absoluteString,
+                    "message": message
+                ]
+            )
+            return
+        }
+
         if needsInitialPermissionPrompt {
             print("BuddyDictationManager: requesting initial permissions")
             logDictationEvent(
@@ -498,12 +539,15 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             }
         }
 
-        lastErrorMessage = nil
-        currentPermissionProblem = nil
         isPreparingToRecord = true
 
         guard await requestMicrophoneAndSpeechPermissionsWithoutDuplicatePrompts() else {
             print("BuddyDictationManager: permissions missing or denied")
+            logVoiceStart(startSource, result: "blocked:permission_denied")
+            if lastErrorMessage == nil {
+                // The debounced permission path returns false without a message.
+                lastErrorMessage = "microphone permission is required for push to talk."
+            }
             logDictationEvent(
                 "voice.dictation.permission_check_failed",
                 fields: [
@@ -515,6 +559,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         }
         guard !Task.isCancelled else {
             print("BuddyDictationManager: start cancelled (shortcut released during permission check)")
+            logVoiceStart(startSource, result: "blocked:released_during_permission_check")
             logDictationEvent(
                 "voice.dictation.start_cancelled",
                 fields: [
@@ -527,6 +572,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         }
         guard pendingStartRequestIdentifier == startRequestIdentifier else {
             print("BuddyDictationManager: start request superseded")
+            logVoiceStart(startSource, result: "blocked:superseded")
             logDictationEvent(
                 "voice.dictation.start_cancelled",
                 fields: [
@@ -561,6 +607,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
         guard !Task.isCancelled else {
             print("BuddyDictationManager: start cancelled (shortcut released before recording began)")
+            logVoiceStart(startSource, result: "blocked:released_before_recording")
             logDictationEvent(
                 "voice.dictation.start_cancelled",
                 fields: [
@@ -578,6 +625,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             try await startRecognitionSession()
             guard pendingStartRequestIdentifier == startRequestIdentifier else {
                 print("BuddyDictationManager: start request superseded during session start")
+                logVoiceStart(startSource, result: "blocked:superseded_during_session_start")
                 logDictationEvent(
                     "voice.dictation.start_cancelled",
                     fields: [
@@ -591,6 +639,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             }
             guard !Task.isCancelled else {
                 print("BuddyDictationManager: start cancelled (shortcut released during session start)")
+                logVoiceStart(startSource, result: "blocked:released_during_session_start")
                 logDictationEvent(
                     "voice.dictation.start_cancelled",
                     fields: [
@@ -608,6 +657,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             activeDictationRecordingStartedAt = Date()
             isPreparingToRecord = false
             print("BuddyDictationManager: recognition session started")
+            logVoiceStart(startSource, result: "started")
             logDictationEvent(
                 "voice.dictation.recording_started",
                 fields: [
@@ -622,6 +672,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
                 fallback: "couldn't start voice input. try again."
             )
             print("BuddyDictationManager: failed to start recognition session (\(transcriptionProvider.displayName)): \(error)")
+            logVoiceStart(startSource, result: "blocked:start_failed")
             logDictationEvent(
                 "voice.dictation.start_failed",
                 fields: [
@@ -699,7 +750,7 @@ final class BuddyDictationManager: NSObject, ObservableObject {
     }
 
     private func tearDownAudioCapture(cancelTranscriptionSession: Bool) {
-        if audioEngine.isRunning {
+        if let audioEngine, audioEngine.isRunning {
             audioEngine.stop()
         }
         removeInputTapIfNeeded()
@@ -712,8 +763,17 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
     private func removeInputTapIfNeeded() {
         guard hasInstalledInputTap else { return }
-        audioEngine.inputNode.removeTap(onBus: 0)
+        audioEngine?.inputNode.removeTap(onBus: 0)
         hasInstalledInputTap = false
+    }
+
+    private func ensureAudioEngine() -> AVAudioEngine {
+        if let audioEngine {
+            return audioEngine
+        }
+        let created = AVAudioEngine()
+        audioEngine = created
+        return created
     }
 
     private func startRecognitionSession() async throws {
@@ -791,14 +851,15 @@ final class BuddyDictationManager: NSObject, ObservableObject {
             fields: [
                 "providerOpenDurationMs": Self.elapsedMilliseconds(since: activeTranscriptionProviderOpenStartedAt),
                 "bufferedAudioBufferCount": bufferedAudioBufferCount,
-                "audioEngineAlreadyRunning": audioEngine.isRunning,
+                "audioEngineAlreadyRunning": audioEngine?.isRunning ?? false,
                 "preProviderAudioBufferingEnabled": shouldStartAudioCaptureBeforeProviderReady
             ]
         )
     }
 
     private func startAudioCaptureBeforeProviderReady() throws {
-        let inputNode = audioEngine.inputNode
+        let engine = ensureAudioEngine()
+        let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
 
         removeInputTapIfNeeded()
@@ -813,8 +874,8 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         }
         hasInstalledInputTap = true
 
-        audioEngine.prepare()
-        try audioEngine.start()
+        engine.prepare()
+        try engine.start()
     }
 
     private func bufferAudioUntilTranscriptionProviderReady(_ buffer: AVAudioPCMBuffer) {
@@ -1008,6 +1069,39 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         activeTranscriptionProviderOpenStartedAt = nil
     }
 
+    private func logVoiceStart(_ startSource: BuddyDictationStartSource, result: String) {
+        print("[OpenClicky][Voice] start (source: \(startSource), provider: \(transcriptionProvider.displayName), result: \(result))")
+    }
+
+    private func startShortcutSessionWatchdog() {
+        shortcutSessionWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.clearStaleShortcutSessionIfNeeded()
+            }
+        }
+    }
+
+    private func clearStaleShortcutSessionIfNeeded() {
+        guard isKeyboardShortcutSessionActiveOrFinalizing,
+              !isActivelyRecordingAudio,
+              !isFinalizingTranscript else {
+            staleShortcutSessionSince = nil
+            return
+        }
+        let now = Date()
+        let staleSince = staleShortcutSessionSince ?? now
+        staleShortcutSessionSince = staleSince
+        let lastStart = lastStartRequestedAt ?? .distantPast
+        guard now.timeIntervalSince(staleSince) > Self.staleShortcutSessionTimeout,
+              now.timeIntervalSince(lastStart) > Self.staleShortcutSessionTimeout else { return }
+
+        print("[OpenClicky][Voice] watchdog cleared stale shortcut session")
+        logDictationEvent("voice.dictation.watchdog_cleared_stale_session")
+        tearDownAudioCapture(cancelTranscriptionSession: true)
+        resetSessionState()
+        staleShortcutSessionSince = nil
+    }
+
     private func logDictationEvent(_ event: String, fields: [String: Any] = [:]) {
         var enrichedFields = fields
         enrichedFields["provider"] = transcriptionProvider.displayName
@@ -1126,7 +1220,9 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
         let hasSpeechRecognitionPermission = await requestSpeechRecognitionPermissionIfNeeded()
         guard hasSpeechRecognitionPermission else {
-            lastErrorMessage = "speech recognition permission is required for push to talk."
+            lastErrorMessage = OpenAIEndpointResolver.usesCustomBaseURL()
+                ? BuddyTranscriptionProviderFactory.customEndpointMissingLocalSTTMessage
+                : "speech recognition permission is required for push to talk."
             return false
         }
 

@@ -9,6 +9,7 @@ import AVFoundation
 import Foundation
 
 enum BuddyTranscriptionProviderID: String, CaseIterable, Identifiable {
+    case localMLXAudio = "local_mlx_audio"
     case automatic = "automatic"
     case parakeet = "parakeet"
     case appleSpeech = "apple"
@@ -20,6 +21,8 @@ enum BuddyTranscriptionProviderID: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
+        case .localMLXAudio:
+            return "Lokal (mlx-audio)"
         case .automatic:
             return "Automatic"
         case .parakeet:
@@ -37,6 +40,8 @@ enum BuddyTranscriptionProviderID: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
+        case .localMLXAudio:
+            return "Local mlx-audio server"
         case .automatic:
             return "Local-first"
         case .parakeet:
@@ -80,6 +85,8 @@ extension BuddyTranscriptionProvider {
 }
 
 enum BuddyTranscriptionProviderFactory {
+    nonisolated static let customEndpointMissingLocalSTTMessage = "Spracheingabe braucht einen lokalen STT-Anbieter; Text funktioniert."
+
     struct ProviderSelection {
         let requestedProviderID: BuddyTranscriptionProviderID
         let displayedProviderID: BuddyTranscriptionProviderID
@@ -111,180 +118,23 @@ enum BuddyTranscriptionProviderFactory {
     }
 
     static func providerIDsForSelectionGrid() -> [BuddyTranscriptionProviderID] {
-        BuddyTranscriptionProviderID.allCases.filter { providerID in
-            switch providerID {
-            case .parakeet:
-                return OpenClickyParakeetTranscriptionProvider().isConfigured
-            default:
-                return true
-            }
-        }
+        // Built-in / cloud STT providers are disabled; only local mlx-audio is selectable.
+        [.localMLXAudio]
     }
 
     static func selectedProviderID() -> BuddyTranscriptionProviderID {
-        let rawValue = UserDefaults.standard.string(forKey: AppBundleConfiguration.userVoiceTranscriptionProviderDefaultsKey)
-            ?? AppBundleConfiguration.stringValue(forKey: "VoiceTranscriptionProvider")
-            ?? BuddyTranscriptionProviderID.automatic.rawValue
-        return BuddyTranscriptionProviderID(rawValue: rawValue.lowercased()) ?? .automatic
+        .localMLXAudio
     }
 
     private static func resolveProviderSelection(preferredProvider: BuddyTranscriptionProviderID? = nil) -> ProviderSelection {
-        let preferredProviderRawValue = AppBundleConfiguration
-            .stringValue(forKey: "VoiceTranscriptionProvider")?
-            .lowercased()
-        let resolvedPreferredProvider = preferredProvider ?? preferredProviderRawValue.flatMap(BuddyTranscriptionProviderID.init(rawValue:))
-
-        let assemblyAIProvider = AssemblyAIStreamingTranscriptionProvider()
-        let deepgramProvider = DeepgramStreamingTranscriptionProvider()
-        let openAIProvider = OpenAIAudioTranscriptionProvider()
-        let parakeetProvider = OpenClickyParakeetTranscriptionProvider()
-
-        if resolvedPreferredProvider == .appleSpeech {
-            return ProviderSelection(
-                requestedProviderID: .appleSpeech,
-                displayedProviderID: .appleSpeech,
-                provider: AppleSpeechTranscriptionProvider()
-            )
-        }
-
-        if resolvedPreferredProvider == .parakeet {
-            if parakeetProvider.isConfigured {
-                return ProviderSelection(
-                    requestedProviderID: .parakeet,
-                    displayedProviderID: .parakeet,
-                    provider: parakeetProvider
-                )
-            }
-
-            print("Transcription: Parakeet preferred but not available, falling back")
-            let fallback = configuredFallback(
-                excluding: .parakeet,
-                assemblyAIProvider: assemblyAIProvider,
-                deepgramProvider: deepgramProvider,
-                openAIProvider: openAIProvider,
-                parakeetProvider: parakeetProvider
-            )
-            return ProviderSelection(
-                requestedProviderID: .parakeet,
-                displayedProviderID: fallback.0,
-                provider: fallback.1
-            )
-        }
-
-        if resolvedPreferredProvider == .assemblyAI {
-            if assemblyAIProvider.isConfigured {
-                return ProviderSelection(
-                    requestedProviderID: .assemblyAI,
-                    displayedProviderID: .assemblyAI,
-                    provider: assemblyAIProvider
-                )
-            }
-
-            print("Transcription: AssemblyAI preferred but not configured, falling back")
-            let fallback = configuredFallback(
-                excluding: .assemblyAI,
-                assemblyAIProvider: assemblyAIProvider,
-                deepgramProvider: deepgramProvider,
-                openAIProvider: openAIProvider,
-                parakeetProvider: parakeetProvider
-            )
-            return ProviderSelection(
-                requestedProviderID: .assemblyAI,
-                displayedProviderID: .assemblyAI,
-                provider: fallback.1
-            )
-        }
-
-        if resolvedPreferredProvider == .deepgram {
-            if deepgramProvider.isConfigured {
-                return ProviderSelection(
-                    requestedProviderID: .deepgram,
-                    displayedProviderID: .deepgram,
-                    provider: deepgramProvider
-                )
-            }
-
-            print("Transcription: Deepgram preferred but not configured, falling back")
-            let fallback = configuredFallback(
-                excluding: .deepgram,
-                assemblyAIProvider: assemblyAIProvider,
-                deepgramProvider: deepgramProvider,
-                openAIProvider: openAIProvider,
-                parakeetProvider: parakeetProvider
-            )
-            return ProviderSelection(
-                requestedProviderID: .deepgram,
-                displayedProviderID: .deepgram,
-                provider: fallback.1
-            )
-        }
-
-        if resolvedPreferredProvider == .openAI {
-            if openAIProvider.isConfigured {
-                return ProviderSelection(
-                    requestedProviderID: .openAI,
-                    displayedProviderID: .openAI,
-                    provider: openAIProvider
-                )
-            }
-
-            print("Transcription: OpenAI preferred but not configured, falling back")
-            let fallback = configuredFallback(
-                excluding: .openAI,
-                assemblyAIProvider: assemblyAIProvider,
-                deepgramProvider: deepgramProvider,
-                openAIProvider: openAIProvider,
-                parakeetProvider: parakeetProvider
-            )
-            return ProviderSelection(
-                requestedProviderID: .openAI,
-                displayedProviderID: .openAI,
-                provider: fallback.1
-            )
-        }
-
-        let fallback = configuredFallback(
-            excluding: nil,
-            assemblyAIProvider: assemblyAIProvider,
-            deepgramProvider: deepgramProvider,
-            openAIProvider: openAIProvider,
-            parakeetProvider: parakeetProvider
-        )
+        // Built-in / cloud STT providers (OpenAI Whisper, Apple Speech, FluidAudio/Parakeet,
+        // Deepgram, AssemblyAI) remain compiled in the codebase but unreachable so no
+        // OpenAI key prompt, Apple Speech authorization, or FluidAudio model load occurs.
+        _ = preferredProvider
         return ProviderSelection(
-            requestedProviderID: .automatic,
-            displayedProviderID: .automatic,
-            provider: fallback.1
+            requestedProviderID: .localMLXAudio,
+            displayedProviderID: .localMLXAudio,
+            provider: LocalMLXAudioTranscriptionProvider()
         )
-    }
-
-    private static func configuredFallback(
-        excluding excludedProvider: BuddyTranscriptionProviderID?,
-        assemblyAIProvider: AssemblyAIStreamingTranscriptionProvider,
-        deepgramProvider: DeepgramStreamingTranscriptionProvider,
-        openAIProvider: OpenAIAudioTranscriptionProvider,
-        parakeetProvider: OpenClickyParakeetTranscriptionProvider
-    ) -> (BuddyTranscriptionProviderID, any BuddyTranscriptionProvider) {
-        if excludedProvider != .parakeet, parakeetProvider.isConfigured {
-            print("Transcription: using Parakeet as fallback")
-            return (.parakeet, parakeetProvider)
-        }
-
-        if excludedProvider != .assemblyAI, assemblyAIProvider.isConfigured {
-            print("Transcription: using AssemblyAI as fallback")
-            return (.assemblyAI, assemblyAIProvider)
-        }
-
-        if excludedProvider != .deepgram, deepgramProvider.isConfigured {
-            print("Transcription: using Deepgram as fallback")
-            return (.deepgram, deepgramProvider)
-        }
-
-        if excludedProvider != .openAI, openAIProvider.isConfigured {
-            print("Transcription: using OpenAI as fallback")
-            return (.openAI, openAIProvider)
-        }
-
-        print("Transcription: using Apple Speech as fallback")
-        return (.appleSpeech, AppleSpeechTranscriptionProvider())
     }
 }

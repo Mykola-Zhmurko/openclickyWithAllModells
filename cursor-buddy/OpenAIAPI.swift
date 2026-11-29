@@ -8,16 +8,23 @@ import Foundation
 /// OpenAI API helper for screen-aware responses through the Responses API.
 class OpenAIAPI {
     private var apiKey: String?
-    private let apiURL: URL
     var model: String
     var maxOutputTokens: Int
     private let session: URLSession
+    private let endpointResolver: (String) -> OpenAIEndpointResolver.ResolvedEndpoint
 
-    init(apiKey: String?, model: String = "gpt-5.6-sol", maxOutputTokens: Int = 128_000) {
+    init(
+        apiKey: String?,
+        model: String = "gpt-5.6-sol",
+        maxOutputTokens: Int = 128_000,
+        endpointResolver: @escaping (String) -> OpenAIEndpointResolver.ResolvedEndpoint = {
+            OpenAIEndpointResolver.resolve(modelID: $0)
+        }
+    ) {
         self.apiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.apiURL = URL(string: "https://api.openai.com/v1/responses")!
         self.model = model
         self.maxOutputTokens = maxOutputTokens
+        self.endpointResolver = endpointResolver
 
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 120
@@ -30,12 +37,17 @@ class OpenAIAPI {
         warmUpTLSConnection()
     }
 
+    var resolvedEndpoint: OpenAIEndpointResolver.ResolvedEndpoint {
+        endpointResolver(model)
+    }
+
     func setAPIKey(_ apiKey: String?) {
         self.apiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func warmUpTLSConnection() {
-        var warmupRequest = URLRequest(url: apiURL)
+    func warmUpTLSConnection() {
+        let warmupURL = resolvedEndpoint.responsesURL
+        var warmupRequest = URLRequest(url: warmupURL)
         warmupRequest.httpMethod = "HEAD"
         warmupRequest.timeoutInterval = 10
         session.dataTask(with: warmupRequest) { _, _, _ in }.resume()
@@ -57,7 +69,11 @@ class OpenAIAPI {
             )
         }
 
-        var request = URLRequest(url: apiURL)
+        let endpoint = resolvedEndpoint
+        let requestURL = endpoint.responsesURL
+        let resolvedModel = endpoint.modelID
+
+        var request = URLRequest(url: requestURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 120
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -98,7 +114,7 @@ class OpenAIAPI {
         ])
 
         let body: [String: Any] = [
-            "model": model,
+            "model": resolvedModel,
             "instructions": systemPrompt,
             "max_output_tokens": maxOutputTokens,
             "input": input + [[
@@ -110,17 +126,29 @@ class OpenAIAPI {
         let bodyData = try JSONSerialization.data(withJSONObject: body)
         request.httpBody = bodyData
         let payloadMB = Double(bodyData.count) / 1_048_576.0
-        print("OpenAI request: \(String(format: "%.1f", payloadMB))MB, \(images.count) image(s), model=\(model), url=\(apiURL.absoluteString)")
+        print("OpenAI request: \(String(format: "%.1f", payloadMB))MB, \(images.count) image(s), model=\(resolvedModel), url=\(requestURL.absoluteString)")
 
         let (data, response) = try await session.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse,
               (200...299).contains(httpResponse.statusCode) else {
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
             let responseString = String(data: data, encoding: .utf8) ?? "Unknown error"
+            OpenClickyMessageLogStore.shared.append(
+                lane: "voice",
+                direction: "error",
+                event: "openai.request.error",
+                fields: [
+                    "model": resolvedModel,
+                    "url": requestURL.absoluteString,
+                    "statusCode": statusCode,
+                    "error": responseString
+                ]
+            )
             throw NSError(
                 domain: "OpenAIAPI",
-                code: (response as? HTTPURLResponse)?.statusCode ?? -1,
-                userInfo: [NSLocalizedDescriptionKey: "API Error: \(responseString)"]
+                code: statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "API Error (\(statusCode), url=\(requestURL.absoluteString), model=\(resolvedModel)): \(responseString)"]
             )
         }
 
@@ -128,7 +156,7 @@ class OpenAIAPI {
             throw NSError(
                 domain: "OpenAIAPI",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid response format"]
+                userInfo: [NSLocalizedDescriptionKey: "Invalid response format (url=\(requestURL.absoluteString), model=\(resolvedModel))"]
             )
         }
 
@@ -137,7 +165,7 @@ class OpenAIAPI {
             throw NSError(
                 domain: "OpenAIAPI",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "OpenAI returned an empty response."]
+                userInfo: [NSLocalizedDescriptionKey: "OpenAI returned an empty response (url=\(requestURL.absoluteString), model=\(resolvedModel))."]
             )
         }
 
@@ -161,7 +189,11 @@ class OpenAIAPI {
             )
         }
 
-        var request = URLRequest(url: apiURL)
+        let endpoint = resolvedEndpoint
+        let requestURL = endpoint.responsesURL
+        let resolvedModel = endpoint.modelID
+
+        var request = URLRequest(url: requestURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 120
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -169,6 +201,7 @@ class OpenAIAPI {
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
         let body = makeResponsesBody(
+            model: resolvedModel,
             images: images,
             systemPrompt: systemPrompt,
             conversationHistory: conversationHistory,
@@ -178,14 +211,14 @@ class OpenAIAPI {
         let bodyData = try JSONSerialization.data(withJSONObject: body)
         request.httpBody = bodyData
         let payloadMB = Double(bodyData.count) / 1_048_576.0
-        print("OpenAI streaming request: \(String(format: "%.1f", payloadMB))MB, \(images.count) image(s), model=\(model), url=\(apiURL.absoluteString)")
+        print("OpenAI streaming request: \(String(format: "%.1f", payloadMB))MB, \(images.count) image(s), model=\(resolvedModel), url=\(requestURL.absoluteString)")
         OpenClickyMessageLogStore.shared.append(
             lane: "voice",
             direction: "outgoing",
             event: "openai.streaming.request",
             fields: [
-                "model": model,
-                "url": apiURL.absoluteString,
+                "model": resolvedModel,
+                "url": requestURL.absoluteString,
                 "payloadBytes": bodyData.count,
                 "transport": "sse",
                 "streamingMethod": "URLSession.bytes",
@@ -203,7 +236,7 @@ class OpenAIAPI {
             throw NSError(
                 domain: "OpenAIAPI",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP response"]
+                userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP response (url=\(requestURL.absoluteString), model=\(resolvedModel))"]
             )
         }
 
@@ -214,7 +247,8 @@ class OpenAIAPI {
             direction: "incoming",
             event: "openai.streaming.connected",
             fields: [
-                "model": model,
+                "model": resolvedModel,
+                "url": requestURL.absoluteString,
                 "statusCode": httpResponse.statusCode,
                 "contentType": contentType,
                 "payloadBytes": bodyData.count,
@@ -230,10 +264,22 @@ class OpenAIAPI {
                 errorBodyChunks.append(line)
             }
             let errorBody = errorBodyChunks.joined(separator: "\n")
+            OpenClickyMessageLogStore.shared.append(
+                lane: "voice",
+                direction: "error",
+                event: "openai.streaming.error",
+                fields: [
+                    "model": resolvedModel,
+                    "url": requestURL.absoluteString,
+                    "statusCode": httpResponse.statusCode,
+                    "contentType": contentType,
+                    "error": errorBody
+                ]
+            )
             throw NSError(
                 domain: "OpenAIAPI",
                 code: httpResponse.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "API Error (\(httpResponse.statusCode), content-type: \(contentType)): \(errorBody)"]
+                userInfo: [NSLocalizedDescriptionKey: "API Error (\(httpResponse.statusCode), url=\(requestURL.absoluteString), model=\(resolvedModel), content-type: \(contentType)): \(errorBody)"]
             )
         }
 
@@ -242,8 +288,11 @@ class OpenAIAPI {
         var firstTextDeltaAt: Date?
 
         for try await line in byteStream.lines {
-            guard line.hasPrefix("data: ") else { continue }
-            let jsonString = String(line.dropFirst(6))
+            guard line.hasPrefix("data:") else { continue }
+            var jsonString = String(line.dropFirst(5))
+            if jsonString.hasPrefix(" ") {
+                jsonString.removeFirst()
+            }
             guard jsonString != "[DONE]" else { break }
             guard let jsonData = jsonString.data(using: .utf8),
                   let eventPayload = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
@@ -261,7 +310,8 @@ class OpenAIAPI {
                         direction: "incoming",
                         event: "openai.streaming.first_text_delta",
                         fields: [
-                            "model": model,
+                            "model": resolvedModel,
+                            "url": requestURL.absoluteString,
                             "transport": "sse",
                             "streamingMethod": "URLSession.bytes",
                             "firstTokenLatencyMs": Self.elapsedMilliseconds(from: startTime, to: firstTextDeltaAt!),
@@ -284,10 +334,20 @@ class OpenAIAPI {
                 }
             } else if eventType == "error" {
                 let message = Self.extractErrorMessage(from: eventPayload)
+                OpenClickyMessageLogStore.shared.append(
+                    lane: "voice",
+                    direction: "error",
+                    event: "openai.streaming.error",
+                    fields: [
+                        "model": resolvedModel,
+                        "url": requestURL.absoluteString,
+                        "error": message
+                    ]
+                )
                 throw NSError(
                     domain: "OpenAIAPI",
                     code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: message]
+                    userInfo: [NSLocalizedDescriptionKey: "\(message) (url=\(requestURL.absoluteString), model=\(resolvedModel))"]
                 )
             }
         }
@@ -296,7 +356,7 @@ class OpenAIAPI {
             throw NSError(
                 domain: "OpenAIAPI",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "OpenAI streaming returned an empty response."]
+                userInfo: [NSLocalizedDescriptionKey: "OpenAI streaming returned an empty response (url=\(requestURL.absoluteString), model=\(resolvedModel))."]
             )
         }
 
@@ -306,7 +366,8 @@ class OpenAIAPI {
             direction: "incoming",
             event: "openai.streaming.response",
             fields: [
-                "model": model,
+                "model": resolvedModel,
+                "url": requestURL.absoluteString,
                 "duration": duration,
                 "durationMs": Self.elapsedMilliseconds(from: startTime, to: Date()),
                 "textDeltaCount": textDeltaCount,
@@ -342,6 +403,7 @@ class OpenAIAPI {
     }
 
     private func makeResponsesBody(
+        model: String,
         images: [(data: Data, label: String)],
         systemPrompt: String,
         conversationHistory: [(userPlaceholder: String, assistantResponse: String)],

@@ -243,7 +243,7 @@ final class OpenClickyNotchCaptureWindowManager {
             openMainPanel: { [weak self] in
                 self?.openPersistentMainPanelKeepingCurrentAnchor()
             },
-            submitText: persistentSubmitText ?? { _ in }
+            submitText: persistentSubmitText
         )
         isUsingDynamicNotchKitStatusSurface = true
         return true
@@ -269,7 +269,8 @@ final class OpenClickyNotchCaptureWindowManager {
             openMainPanel: { [weak self] in
                 self?.pinAnchorScreenToActiveInteractionIfNeeded()
                 self?.persistentShowMainPanel?()
-            }
+            },
+            submitText: persistentSubmitText
         )
         isUsingDynamicNotchKitStatusSurface = true
         return true
@@ -294,7 +295,7 @@ final class OpenClickyNotchCaptureWindowManager {
                     self?.pinAnchorScreenToActiveInteractionIfNeeded()
                     self?.persistentShowMainPanel?()
                 },
-                submitText: persistentSubmitText ?? { _ in },
+                submitText: persistentSubmitText,
                 opensExpanded: opensExpanded
             )
             isUsingDynamicNotchKitStatusSurface = true
@@ -311,7 +312,7 @@ final class OpenClickyNotchCaptureWindowManager {
                     self?.pinAnchorScreenToActiveInteractionIfNeeded()
                     self?.persistentShowMainPanel?()
                 },
-                submitText: persistentSubmitText ?? { _ in },
+                submitText: persistentSubmitText,
                 opensExpanded: opensExpanded
             )
             isUsingDynamicNotchKitStatusSurface = true
@@ -343,10 +344,24 @@ final class OpenClickyNotchCaptureWindowManager {
         contentView?.setAgentWorkActive(activity.isActive, foregroundAppName: foregroundAppName)
     }
 
-    func showTextInput(accentTheme: ClickyAccentTheme? = nil, submitText: @escaping (String) -> Void) {
-        let accentColor = Self.nsAccentColor(for: accentTheme)
-        persistentAccentColor = accentColor
+    func showTextInput(
+        accentTheme: ClickyAccentTheme? = nil,
+        focusSource: String = "shortcut",
+        submitText: @escaping (String) -> Void
+    ) {
+        persistentAccentColor = Self.nsAccentColor(for: accentTheme)
         persistentSubmitText = submitText
+        presentNotchInput(focusesInput: true, focusSource: focusSource)
+    }
+
+    /// Shows a one-line status (blocked input, voice error) in the expanded
+    /// notch without activating OpenClicky or taking keyboard focus.
+    func showInputStatusMessage(_ message: String) {
+        dynamicNotchKitBridge.showInlineMessage(message)
+        presentNotchInput(focusesInput: false, focusSource: "status")
+    }
+
+    private func presentNotchInput(focusesInput: Bool, focusSource: String) {
         // Quick input is a pointer/display action: if the user invokes it
         // while working on an external monitor, do not let an older frontmost
         // MacBook window pull the input back to the built-in notch display.
@@ -362,14 +377,16 @@ final class OpenClickyNotchCaptureWindowManager {
         let hidesWhenClosed = !Self.hasPhysicalNotch(on: screen)
         dynamicNotchKitBridge.showTextInput(
             on: screen,
-            accentColor: accentColor,
+            accentColor: persistentAccentColor,
             foregroundAppIcon: foregroundAppIcon,
             foregroundAppName: foregroundAppName,
-            submitText: submitText,
+            submitText: persistentSubmitText,
             openMainPanel: { [weak self] in
                 self?.openPersistentMainPanelKeepingCurrentAnchor()
             },
             hidesWhenClosed: hidesWhenClosed,
+            focusesInput: focusesInput,
+            focusSource: focusSource,
             onHiddenWhenClosed: hidesWhenClosed ? { [weak self, weak screen] in
                 guard let screen else { return }
                 self?.restoreFallbackPillAfterExternalInput(on: screen)

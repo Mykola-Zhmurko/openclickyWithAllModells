@@ -230,7 +230,11 @@ struct OpenClickyNotchPanelView: View {
     }
 
     private var voiceModelLabel: String {
-        OpenClickyModelCatalog.voiceResponseModel(withID: companionManager.selectedModel).label
+        let resolvedID = companionManager.resolvedVoiceResponseModelID(for: companionManager.selectedModel)
+        if resolvedID != companionManager.selectedModel {
+            return resolvedID
+        }
+        return OpenClickyModelCatalog.voiceResponseModel(withID: resolvedID).label
     }
 
     private var speechModelLabel: String {
@@ -320,7 +324,7 @@ struct OpenClickyNotchPanelView: View {
             ),
             OpenClickyNotchConnectionRow(
                 title: "Agent Mode",
-                detail: "\(visibleAgentSessionCount) sessions · \(agentStore.agents.count) specialist agents · model \(companionManager.codexAgentSession.model)",
+                detail: "\(visibleAgentSessionCount) sessions · \(agentStore.agents.count) specialist agents · model \(companionManager.codexAgentSession.resolvedModel)",
                 state: companionManager.codexAgentSessions.isEmpty ? .needsAttention : .ready,
                 systemImageName: "terminal.fill"
             ),

@@ -599,6 +599,13 @@ struct CodexAgentModeSettingsSheet: View {
                                     select: session.setModel
                                 )
 
+                                if session.resolvedModel != session.model {
+                                    Text("Active model: \(session.resolvedModel)")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundColor(DS.Colors.textSecondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+
                                 settingsActionButton(
                                     title: "Open Agent chat",
                                     systemImage: "message",

@@ -55,8 +55,8 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
     @Published private(set) var latestFrameCapturedAt: Date?
     @Published private(set) var lastErrorMessage: String?
 
-    private let captureSession = AVCaptureSession()
-    private let videoOutput = AVCaptureVideoDataOutput()
+    private var captureSession: AVCaptureSession?
+    private var videoOutput: AVCaptureVideoDataOutput?
     private let captureQueue = DispatchQueue(label: "com.openclicky.camera.capture", qos: .userInitiated)
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private var latestFrame: OpenClickyCameraFrame?
@@ -66,7 +66,6 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
     private override init() {
         self.selectedCameraID = UserDefaults.standard.string(forKey: AppBundleConfiguration.userCameraDeviceIDDefaultsKey) ?? ""
         super.init()
-        refreshAvailableCameras()
     }
 
     var isAuthorized: Bool { authorizationStatus == .authorized }
@@ -75,7 +74,47 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
         selectedCameraDevice()?.localizedName ?? availableCameras.first?.localizedName ?? "Camera"
     }
 
-    func refreshAvailableCameras() {
+    static func authorizationStatusDescription(
+        _ status: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+    ) -> String {
+        switch status {
+        case .notDetermined: return "not_determined"
+        case .restricted: return "restricted"
+        case .denied: return "denied"
+        case .authorized: return "authorized"
+        @unknown default: return "unknown"
+        }
+    }
+
+    static func permissionErrorMessage(for status: AVAuthorizationStatus) -> String {
+        switch status {
+        case .denied, .restricted:
+            return "Camera permission is blocked in macOS Privacy settings."
+        case .notDetermined:
+            return "Camera permission was not granted."
+        case .authorized:
+            return "Camera permission is granted."
+        @unknown default:
+            return "Camera permission is unavailable."
+        }
+    }
+
+    func refreshAvailableCameras(reportUnauthorized: Bool = false) {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        guard status == .authorized else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.authorizationStatus = status
+                self.availableCameras = []
+                if reportUnauthorized {
+                    self.lastErrorMessage = status == .notDetermined
+                        ? "Camera permission is required to list cameras."
+                        : Self.permissionErrorMessage(for: status)
+                }
+            }
+            return
+        }
+
         let devices = Self.discoverVideoDevices()
         let mapped = devices.map {
             OpenClickyCameraDevice(
@@ -91,7 +130,10 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
             if self.selectedCameraID.isEmpty || !mapped.contains(where: { $0.id == self.selectedCameraID }) {
                 self.selectedCameraID = mapped.first?.id ?? ""
             }
-            self.authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            self.authorizationStatus = status
+            if reportUnauthorized {
+                self.lastErrorMessage = nil
+            }
         }
     }
 
@@ -109,22 +151,56 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
                     continuation.resume(returning: granted)
                 }
             }
+            let updatedStatus = AVCaptureDevice.authorizationStatus(for: .video)
             await MainActor.run {
-                authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+                authorizationStatus = updatedStatus
                 if !granted {
                     lastErrorMessage = "Camera permission was not granted."
+                } else {
+                    lastErrorMessage = nil
                 }
+            }
+            if !granted {
+                OpenClickyMessageLogStore.shared.append(
+                    lane: "visual",
+                    direction: "error",
+                    event: "camera.permission_denied",
+                    fields: [
+                        "authorizationStatus": Self.authorizationStatusDescription(updatedStatus),
+                        "error": "Camera permission was not granted."
+                    ]
+                )
             }
             return granted
         case .denied, .restricted:
+            let message = Self.permissionErrorMessage(for: status)
             await MainActor.run {
-                lastErrorMessage = "Camera permission is blocked in macOS Privacy settings."
+                lastErrorMessage = message
             }
+            OpenClickyMessageLogStore.shared.append(
+                lane: "visual",
+                direction: "error",
+                event: "camera.permission_denied",
+                fields: [
+                    "authorizationStatus": Self.authorizationStatusDescription(status),
+                    "error": message
+                ]
+            )
             return false
         @unknown default:
+            let message = Self.permissionErrorMessage(for: status)
             await MainActor.run {
-                lastErrorMessage = "Camera permission is unavailable."
+                lastErrorMessage = message
             }
+            OpenClickyMessageLogStore.shared.append(
+                lane: "visual",
+                direction: "error",
+                event: "camera.permission_denied",
+                fields: [
+                    "authorizationStatus": Self.authorizationStatusDescription(status),
+                    "error": message
+                ]
+            )
             return false
         }
     }
@@ -132,6 +208,7 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
     func startCaptureSession() {
         Task {
             guard await requestCameraAccessIfNeeded() else { return }
+            refreshAvailableCameras()
             captureQueue.async { [weak self = self] in
                 self?.configureAndStartOnCaptureQueue()
             }
@@ -141,8 +218,8 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
     func stopCaptureSession() {
         captureQueue.async { [weak self] in
             guard let self else { return }
-            if self.captureSession.isRunning {
-                self.captureSession.stopRunning()
+            if let session = self.captureSession, session.isRunning {
+                session.stopRunning()
             }
             DispatchQueue.main.async {
                 self.isRunning = false
@@ -153,8 +230,8 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
     func restartCaptureSession() {
         captureQueue.async { [weak self] in
             guard let self else { return }
-            if self.captureSession.isRunning {
-                self.captureSession.stopRunning()
+            if let session = self.captureSession, session.isRunning {
+                session.stopRunning()
             }
             self.isConfigured = false
             self.configureAndStartOnCaptureQueue()
@@ -163,7 +240,20 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
 
     func captureJPEGFrame(labelPrefix: String = "camera") async throws -> OpenClickyCameraFrame {
         if !isRunning {
-            startCaptureSession()
+            try await ensureCaptureSessionRunning()
+        } else if AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+            stopCaptureSession()
+            let status = AVCaptureDevice.authorizationStatus(for: .video)
+            let message = Self.permissionErrorMessage(for: status)
+            await MainActor.run {
+                authorizationStatus = status
+                lastErrorMessage = message
+            }
+            throw NSError(
+                domain: "OpenClickyCameraCaptureController",
+                code: -5,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
         }
 
         let deadline = Date().addingTimeInterval(2.0)
@@ -188,45 +278,86 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
         )
     }
 
-    private func configureAndStartOnCaptureQueue() {
-        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
-            DispatchQueue.main.async { [weak self] in
-                self?.authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
-                self?.lastErrorMessage = "Camera permission is required."
+    private func ensureCaptureSessionRunning() async throws {
+        guard await requestCameraAccessIfNeeded() else {
+            let status = AVCaptureDevice.authorizationStatus(for: .video)
+            throw NSError(
+                domain: "OpenClickyCameraCaptureController",
+                code: -5,
+                userInfo: [NSLocalizedDescriptionKey: Self.permissionErrorMessage(for: status)]
+            )
+        }
+
+        refreshAvailableCameras()
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            captureQueue.async { [weak self = self] in
+                guard let self else {
+                    continuation.resume(returning: ())
+                    return
+                }
+                if let error = self.configureAndStartOnCaptureQueue() {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: ())
+                }
             }
-            return
+        }
+    }
+
+    @discardableResult
+    private func configureAndStartOnCaptureQueue() -> Error? {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        guard status == .authorized else {
+            let message = Self.permissionErrorMessage(for: status)
+            DispatchQueue.main.async { [weak self] in
+                self?.authorizationStatus = status
+                self?.lastErrorMessage = message
+            }
+            return NSError(
+                domain: "OpenClickyCameraCaptureController",
+                code: -5,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
         }
 
         do {
             if !isConfigured {
                 try configureSessionOnCaptureQueue()
             }
-            if !captureSession.isRunning {
-                captureSession.startRunning()
+            if let session = captureSession, !session.isRunning {
+                session.startRunning()
             }
             DispatchQueue.main.async { [weak self] in
                 self?.isRunning = true
                 self?.lastErrorMessage = nil
                 self?.authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
             }
+            return nil
         } catch {
             DispatchQueue.main.async { [weak self] in
                 self?.isRunning = false
                 self?.lastErrorMessage = error.localizedDescription
             }
+            return error
         }
     }
 
     private func configureSessionOnCaptureQueue() throws {
-        captureSession.beginConfiguration()
-        defer { captureSession.commitConfiguration() }
+        let session = captureSession ?? AVCaptureSession()
+        captureSession = session
+        let output = videoOutput ?? AVCaptureVideoDataOutput()
+        videoOutput = output
 
-        captureSession.inputs.forEach { captureSession.removeInput($0) }
-        captureSession.outputs.forEach { captureSession.removeOutput($0) }
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
 
-        captureSession.sessionPreset = .high
+        session.inputs.forEach { session.removeInput($0) }
+        session.outputs.forEach { session.removeOutput($0) }
 
-        guard let device = selectedAVCaptureDevice() ?? Self.discoverVideoDevices().first else {
+        session.sessionPreset = .high
+
+        guard let device = selectedAVCaptureDevice() else {
             throw NSError(
                 domain: "OpenClickyCameraCaptureController",
                 code: -1,
@@ -235,30 +366,30 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
         }
 
         let input = try AVCaptureDeviceInput(device: device)
-        guard captureSession.canAddInput(input) else {
+        guard session.canAddInput(input) else {
             throw NSError(
                 domain: "OpenClickyCameraCaptureController",
                 code: -3,
                 userInfo: [NSLocalizedDescriptionKey: "OpenClicky could not attach the selected camera."]
             )
         }
-        captureSession.addInput(input)
+        session.addInput(input)
 
-        videoOutput.alwaysDiscardsLateVideoFrames = true
-        videoOutput.videoSettings = [
+        output.alwaysDiscardsLateVideoFrames = true
+        output.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
         ]
-        videoOutput.setSampleBufferDelegate(self, queue: captureQueue)
-        guard captureSession.canAddOutput(videoOutput) else {
+        output.setSampleBufferDelegate(self, queue: captureQueue)
+        guard session.canAddOutput(output) else {
             throw NSError(
                 domain: "OpenClickyCameraCaptureController",
                 code: -4,
                 userInfo: [NSLocalizedDescriptionKey: "OpenClicky could not attach camera frame output."]
             )
         }
-        captureSession.addOutput(videoOutput)
+        session.addOutput(output)
 
-        if let connection = videoOutput.connection(with: .video) {
+        if let connection = output.connection(with: .video) {
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
                 connection.isVideoMirrored = device.position == .front || device.position == .unspecified
@@ -292,6 +423,9 @@ final class OpenClickyCameraCaptureController: NSObject, ObservableObject, AVCap
     }
 
     private static func discoverVideoDevices() -> [AVCaptureDevice] {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            return []
+        }
         let discoverySession = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInWideAngleCamera, .external],
             mediaType: .video,

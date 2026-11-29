@@ -208,6 +208,7 @@ final class OpenClickyExternalControlBridgeServer: @unchecked Sendable {
             ]
             if AppBundleConfiguration.externalInferenceProxyEnabled() {
                 body["proxyEndpoints"] = ["/v1/messages", "/v1/responses", "/v1/chat/completions"]
+                body["openAIBaseURL"] = OpenAIEndpointResolver.effectiveBaseURL().absoluteString
             }
             sendJSON(body, statusCode: 200, on: connection)
             return
@@ -417,26 +418,29 @@ final class OpenClickyExternalControlBridgeServer: @unchecked Sendable {
                     )
                 }
             } catch {
+                let targetURL = proxyRequest.url?.absoluteString ?? request.path
                 self.queue.async {
-                    self.sendJSON(["ok": false, "error": "Inference proxy failed: \(error.localizedDescription)"], statusCode: 502, on: connection)
+                    self.sendJSON(["ok": false, "error": "Inference proxy failed (\(targetURL)): \(error.localizedDescription)"], statusCode: 502, on: connection)
                 }
             }
         }
     }
 
     private func makeInferenceProxyURLRequest(from request: HTTPRequest) -> URLRequest? {
-        let targetBase: String
+        let resolvedURL: URL?
         let apiKey: String?
         if request.path == "/v1/messages" {
-            targetBase = AppBundleConfiguration.anthropicBaseURL()
+            let targetBase = AppBundleConfiguration.anthropicBaseURL()
+            resolvedURL = URL(string: targetBase + request.path)
             apiKey = AppBundleConfiguration.anthropicAPIKey()
         } else {
-            targetBase = "https://api.openai.com"
+            let endpoint = OpenAIEndpointResolver.resolve(modelID: "")
+            resolvedURL = endpoint.url(appendingPath: request.path)
             apiKey = AppBundleConfiguration.openAIAPIKey()
         }
 
         guard let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let url = URL(string: targetBase + request.path) else { return nil }
+              let url = resolvedURL else { return nil }
 
         var upstream = URLRequest(url: url)
         upstream.httpMethod = request.method

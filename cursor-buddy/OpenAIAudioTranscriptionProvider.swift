@@ -26,12 +26,17 @@ final class OpenAIAudioTranscriptionProvider: BuddyTranscriptionProvider {
     let requiresSpeechRecognitionPermission = false
 
     var isConfigured: Bool {
-        apiKey != nil
+        apiKey != nil && !OpenAIEndpointResolver.usesCustomBaseURL()
     }
 
     var unavailableExplanation: String? {
-        guard !isConfigured else { return nil }
-        return "Whisper transcription is not configured. Add a Codex/OpenAI key."
+        if OpenAIEndpointResolver.usesCustomBaseURL() {
+            return BuddyTranscriptionProviderFactory.customEndpointMissingLocalSTTMessage
+        }
+        guard apiKey != nil else {
+            return "Whisper transcription is not configured. Add a Codex/OpenAI key."
+        }
+        return nil
     }
 
     func startStreamingSession(
@@ -40,7 +45,7 @@ final class OpenAIAudioTranscriptionProvider: BuddyTranscriptionProvider {
         onFinalTranscriptReady: @escaping (String) -> Void,
         onError: @escaping (Error) -> Void
     ) async throws -> any BuddyStreamingTranscriptionSession {
-        guard let apiKey else {
+        guard isConfigured, let apiKey else {
             throw OpenAIAudioTranscriptionProviderError(
                 message: unavailableExplanation ?? "Whisper transcription is not configured."
             )

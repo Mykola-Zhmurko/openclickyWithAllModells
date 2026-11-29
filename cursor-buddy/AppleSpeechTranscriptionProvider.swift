@@ -20,8 +20,15 @@ struct AppleSpeechTranscriptionProviderError: LocalizedError {
 final class AppleSpeechTranscriptionProvider: BuddyTranscriptionProvider {
     let displayName = "Apple Speech"
     let requiresSpeechRecognitionPermission = true
-    let isConfigured = true
-    let unavailableExplanation: String? = nil
+
+    var isConfigured: Bool {
+        Self.makeBestAvailableSpeechRecognizer() != nil
+    }
+
+    var unavailableExplanation: String? {
+        guard !isConfigured else { return nil }
+        return BuddyTranscriptionProviderFactory.customEndpointMissingLocalSTTMessage
+    }
 
     func startStreamingSession(
         keyterms: [String],
@@ -30,7 +37,11 @@ final class AppleSpeechTranscriptionProvider: BuddyTranscriptionProvider {
         onError: @escaping (Error) -> Void
     ) async throws -> any BuddyStreamingTranscriptionSession {
         guard let speechRecognizer = Self.makeBestAvailableSpeechRecognizer() else {
-            throw AppleSpeechTranscriptionProviderError(message: "dictation is not available on this mac.")
+            throw AppleSpeechTranscriptionProviderError(
+                message: OpenAIEndpointResolver.usesCustomBaseURL()
+                    ? BuddyTranscriptionProviderFactory.customEndpointMissingLocalSTTMessage
+                    : "dictation is not available on this mac."
+            )
         }
 
         return try AppleSpeechTranscriptionSession(

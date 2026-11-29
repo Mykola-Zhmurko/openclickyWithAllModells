@@ -16,7 +16,6 @@ struct CompanionPanelView: View {
     @AppStorage(ClickyCursorAvatarStyle.userDefaultsKey) private var avatarStyleRawValue = ClickyCursorAvatarStyle.default.storageValue
     @AppStorage(ClickyCursorAvatarSizePreference.userDefaultsKey) private var cursorAvatarSizeScale = ClickyCursorAvatarSizePreference.defaultScale
     @ObservedObject private var petLibrary = ClickyBuddyPetLibrary.shared
-    @StateObject private var localSpeechModelManager = OpenClickyLocalSpeechModelManager.shared
     @State private var isPanelPinned: Bool
     @State private var isShowingHatchSheet: Bool = false
     @State private var hatchPetName: String = ""
@@ -50,7 +49,7 @@ struct CompanionPanelView: View {
             onPanelDismiss: {
                 NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
             },
-            onQuit: { NSApp.terminate(nil) },
+            onQuit: { CompanionAppDelegate.requestRealQuit(reason: "panel_quit_button") },
             onOpenHUD: { companionManager.showCodexHUD() },
             onOpenMemory: { companionManager.showMemoryWindow() },
             onOpenVisual: { companionManager.showVisualIntelligenceWorkspace() },
@@ -393,7 +392,7 @@ struct CompanionPanelView: View {
                 systemImageName: "waveform",
                 title: "Local voice",
                 detail: firstRunLocalSpeechDetail,
-                status: localSpeechModelManager.state(for: localSpeechModelManager.selectedVersion).label
+                status: "Lokal (mlx-audio)"
             )
 
             firstRunSetupRow(
@@ -434,13 +433,7 @@ struct CompanionPanelView: View {
     }
 
     private var firstRunLocalSpeechDetail: String {
-        guard localSpeechModelManager.isAppleSilicon else {
-            return "Parakeet requires Apple Silicon. Apple Speech remains available locally."
-        }
-        if localSpeechModelManager.state(for: localSpeechModelManager.selectedVersion).isReady {
-            return "\(localSpeechModelManager.selectedVersion.label) is installed and ready if you want local Parakeet listening."
-        }
-        return "\(localSpeechModelManager.selectedVersion.label) is not downloaded yet. Open Settings when you want to install local Parakeet."
+        "Uses local mlx-audio at \(AppBundleConfiguration.localAudioBaseURL()) for STT and TTS (no API key required)."
     }
 
     private var isCodexRuntimeDetected: Bool {

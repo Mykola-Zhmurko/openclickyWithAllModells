@@ -57,6 +57,20 @@ struct OpenClickyNotchContextSuggestion: Equatable {
     }
 }
 
+/// Makes OpenClicky able to receive keystrokes: a hidden or inactive app
+/// leaves its windows visible but dead to keyboard input.
+@MainActor
+enum OpenClickyInputActivation {
+    static func restore() {
+        let wasHidden = NSApp.isHidden
+        if wasHidden {
+            NSApp.unhide(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        print("[OpenClicky][Input] restored activation (hidden: \(wasHidden))")
+    }
+}
+
 #if canImport(DynamicNotchKit)
 import DynamicNotchKit
 import Combine
@@ -144,7 +158,15 @@ private final class OpenClickyDynamicNotchKitModel: ObservableObject {
     var onHiddenWhenClosed: (() -> Void)?
     /// Bumped to ask the expanded input row to take keyboard focus.
     @Published var inputFocusRequest = 0
-    var submitText: (String) -> Void = { _ in }
+    /// nil means no caller wired a submit handler; the input row reports
+    /// that instead of silently dropping the prompt.
+    var submitText: ((String) -> Void)?
+    /// Activates OpenClicky, keys the notch panel, then focuses the field.
+    /// Set by the bridge; used for every explicit interaction with the input.
+    var focusInput: () -> Void = {}
+    /// One-line status (blocked input, voice errors) shown in the notch.
+    @Published var inlineMessage: String?
+    private var inlineMessageClearTask: Task<Void, Never>?
 
     var hasDraftContent: Bool {
         !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty
@@ -154,10 +176,21 @@ private final class OpenClickyDynamicNotchKitModel: ObservableObject {
         selectedInputMethod?.placeholder ?? "Ask OpenClicky…"
     }
 
+    func showInlineMessage(_ message: String) {
+        inlineMessage = message
+        inlineMessageClearTask?.cancel()
+        inlineMessageClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.inlineMessage = nil
+            self.closeNotchIfIdle()
+        }
+    }
+
     func toggleInputMethod(_ method: OpenClickyNotchInputMethod) {
         selectedInputMethod = selectedInputMethod == method ? nil : method
         isInputFocused = true
-        inputFocusRequest &+= 1
+        focusInput()
     }
 
     func promptForSelectedInputMethod(_ instruction: String) -> String {
@@ -195,6 +228,11 @@ private final class OpenClickyDynamicNotchKitModel: ObservableObject {
     func runContextAction(_ prompt: String) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard let submitText else {
+            print("[OpenClicky][Input] submit dropped: submitText not wired (chars: \(trimmed.count))")
+            showInlineMessage("Input not connected")
+            return
+        }
         contextSuggestion = nil
         submitText(trimmed)
         closeNotch()
@@ -485,6 +523,9 @@ final class OpenClickyDynamicNotchKitBridge {
             OpenClickyDynamicNotchKitCompactTrailingView(model: self.model)
         }
         notch.transitionConfiguration.skipIntermediateHides = true
+        model.focusInput = { [weak self] in
+            self?.focusNotchInput(source: "click")
+        }
         model.openNotch = { [weak self] in
             guard let self else { return }
             DispatchQueue.main.async { [weak self] in
@@ -519,6 +560,26 @@ final class OpenClickyDynamicNotchKitBridge {
             ?? NSScreen.openClickyActiveInteractionScreen()
             ?? NSScreen.main
             ?? NSScreen.screens.first
+    }
+
+    /// The notch panel is a non-activating panel ordered front without
+    /// activation, so keystrokes go to the app behind it until OpenClicky is
+    /// active and the panel is key. Only call this for explicit interaction
+    /// (click, shortcut, menu) — never for hover.
+    func focusNotchInput(source: String) {
+        print("[OpenClicky][Input] focus requested (source: \(source))")
+        OpenClickyInputActivation.restore()
+        keyNotchWindowAndFocusField()
+    }
+
+    private func keyNotchWindowAndFocusField() {
+        notch.windowController?.window?.makeKeyAndOrderFront(nil)
+        model.inputFocusRequest &+= 1
+    }
+
+    /// Shows a one-line status in the expanded notch without taking focus.
+    func showInlineMessage(_ message: String) {
+        model.showInlineMessage(message)
     }
 
     /// Tracks whether a bounded hide already resumed its continuation, so the
@@ -594,7 +655,7 @@ final class OpenClickyDynamicNotchKitBridge {
         hasRunningAgentWork: Bool,
         agentLiveActivity: OpenClickyAgentLiveActivity? = nil,
         openMainPanel: @escaping () -> Void,
-        submitText: @escaping (String) -> Void = { _ in },
+        submitText: ((String) -> Void)? = nil,
         opensExpanded: Bool = false
     ) {
         let liveActivity = agentLiveActivity ?? OpenClickyAgentLiveActivity()
@@ -610,7 +671,7 @@ final class OpenClickyDynamicNotchKitBridge {
         model.openMainPanel = openMainPanel
         model.submitText = submitText
         Task {
-            let shouldShowExpanded = opensExpanded || model.isInputFocused || model.hasDraftContent
+            let shouldShowExpanded = opensExpanded || model.isInputFocused || model.hasDraftContent || model.inlineMessage != nil
             if shouldShowExpanded {
                 model.isExpanded = true
                 await expandNotch(on: screen)
@@ -629,7 +690,7 @@ final class OpenClickyDynamicNotchKitBridge {
         foregroundAppIcon: NSImage?,
         foregroundAppName: String,
         openMainPanel: @escaping () -> Void,
-        submitText: @escaping (String) -> Void = { _ in },
+        submitText: ((String) -> Void)? = nil,
         opensExpanded: Bool = false
     ) {
         model.hidesWhenClosed = false
@@ -664,12 +725,17 @@ final class OpenClickyDynamicNotchKitBridge {
         accentColor: NSColor,
         foregroundAppIcon: NSImage?,
         foregroundAppName: String,
-        submitText: @escaping (String) -> Void,
+        submitText: ((String) -> Void)?,
         openMainPanel: @escaping () -> Void = {},
         hidesWhenClosed: Bool = false,
         focusesInput: Bool = true,
+        focusSource: String = "shortcut",
         onHiddenWhenClosed: (() -> Void)? = nil
     ) {
+        if focusesInput {
+            // Activate before presenting: windows of a hidden app stay dead.
+            focusNotchInput(source: focusSource)
+        }
         model.hidesWhenClosed = hidesWhenClosed
         model.onHiddenWhenClosed = hidesWhenClosed ? onHiddenWhenClosed : nil
         model.contextSuggestion = nil
@@ -683,11 +749,9 @@ final class OpenClickyDynamicNotchKitBridge {
         Task {
             await expandNotch(on: screen)
             guard focusesInput else { return }
-            notch.windowController?.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
             // Let SwiftUI lay out the expanded view before requesting focus.
             try? await Task.sleep(nanoseconds: 120_000_000)
-            model.inputFocusRequest &+= 1
+            keyNotchWindowAndFocusField()
         }
     }
 
@@ -939,9 +1003,9 @@ private struct OpenClickyDynamicNotchKitExpandedView: View {
                         .font(.system(size: 13, weight: .heavy))
                         .foregroundStyle(primaryTextColor.opacity(0.96))
                         .lineLimit(1)
-                    Text(expandedSubtitle)
+                    Text(model.inlineMessage ?? expandedSubtitle)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(primaryTextColor.opacity(0.56))
+                        .foregroundStyle(model.inlineMessage == nil ? primaryTextColor.opacity(0.56) : Color.orange)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -1155,6 +1219,7 @@ private struct OpenClickyDynamicNotchKitInputRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .focused($fieldFocused)
+                    .simultaneousGesture(TapGesture().onEnded { model.focusInput() })
                     .onSubmit(submit)
                     .onKeyPress(.return, phases: .down) { keyPress in
                         if keyPress.modifiers.contains(.shift) {
@@ -1287,6 +1352,7 @@ private struct OpenClickyDynamicNotchKitInputRow: View {
     }
 
     private func pickAttachments() {
+        model.focusInput()
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -1306,9 +1372,18 @@ private struct OpenClickyDynamicNotchKitInputRow: View {
     private func submit() {
         let trimmed = model.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !model.draftAttachments.isEmpty else { return }
+        // One click on the send arrow must work even if the field never had
+        // focus: activate OpenClicky and key the panel before sending.
+        model.focusInput()
+        guard let send = model.submitText else {
+            print("[OpenClicky][Input] submit dropped: submitText not wired (chars: \(trimmed.count))")
+            model.showInlineMessage("Input not connected")
+            return
+        }
         let instruction = Self.composePrompt(trimmed, attachments: model.draftAttachments)
         let prompt = model.promptForSelectedInputMethod(instruction)
-        let send = model.submitText
+        let method = model.selectedInputMethod?.rawValue ?? "ask"
+        print("[OpenClicky][Input] notch submit (chars: \(trimmed.count), method: \(method))")
         DispatchQueue.main.async {
             model.draftText = ""
             model.draftAttachments = []
@@ -1486,9 +1561,9 @@ private struct OpenClickyDynamicNotchKitMiniMeter: View {
 #else
 @MainActor
 final class OpenClickyDynamicNotchKitBridge {
-    func showCollapsed(on screen: NSScreen, accentColor: NSColor, foregroundAppIcon: NSImage?, foregroundAppName: String, hasRunningAgentWork: Bool, agentLiveActivity: OpenClickyAgentLiveActivity = OpenClickyAgentLiveActivity(), openMainPanel: @escaping () -> Void, submitText: @escaping (String) -> Void = { _ in }, opensExpanded: Bool = false) {}
-    func showVoice(_ phase: OpenClickyNotchVoicePhase, audioPowerLevel: CGFloat, on screen: NSScreen, accentColor: NSColor, foregroundAppIcon: NSImage?, foregroundAppName: String, openMainPanel: @escaping () -> Void, submitText: @escaping (String) -> Void = { _ in }, opensExpanded: Bool = false) {}
-    func showTextInput(on screen: NSScreen, accentColor: NSColor, foregroundAppIcon: NSImage?, foregroundAppName: String, submitText: @escaping (String) -> Void, hidesWhenClosed: Bool = false, focusesInput: Bool = true, onHiddenWhenClosed: (() -> Void)? = nil) {}
+    func showCollapsed(on screen: NSScreen, accentColor: NSColor, foregroundAppIcon: NSImage?, foregroundAppName: String, hasRunningAgentWork: Bool, agentLiveActivity: OpenClickyAgentLiveActivity = OpenClickyAgentLiveActivity(), openMainPanel: @escaping () -> Void, submitText: ((String) -> Void)? = nil, opensExpanded: Bool = false) {}
+    func showVoice(_ phase: OpenClickyNotchVoicePhase, audioPowerLevel: CGFloat, on screen: NSScreen, accentColor: NSColor, foregroundAppIcon: NSImage?, foregroundAppName: String, openMainPanel: @escaping () -> Void, submitText: ((String) -> Void)? = nil, opensExpanded: Bool = false) {}
+    func showTextInput(on screen: NSScreen, accentColor: NSColor, foregroundAppIcon: NSImage?, foregroundAppName: String, submitText: ((String) -> Void)?, openMainPanel: @escaping () -> Void = {}, hidesWhenClosed: Bool = false, focusesInput: Bool = true, focusSource: String = "shortcut", onHiddenWhenClosed: (() -> Void)? = nil) {}
     func showContextSuggestion(_ suggestion: OpenClickyNotchContextSuggestion, on screen: NSScreen, accentColor: NSColor, foregroundAppIcon: NSImage?, foregroundAppName: String, submitText: @escaping (String) -> Void) {}
     func open(on screen: NSScreen) {}
     func close(on screen: NSScreen) {}
@@ -1496,6 +1571,8 @@ final class OpenClickyDynamicNotchKitBridge {
     func updateForegroundApp(icon: NSImage?, name: String) {}
     func updateTheme(accentColor: NSColor, theme: ClickyTheme) {}
     func updateAgentLiveActivity(_ activity: OpenClickyAgentLiveActivity) {}
+    func focusNotchInput(source: String) {}
+    func showInlineMessage(_ message: String) {}
     func hide() {}
 }
 #endif

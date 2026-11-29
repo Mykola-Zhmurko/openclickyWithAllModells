@@ -1,0 +1,10 @@
+The project currently does not compile. Fix exactly these Swift compiler errors, minimal and clean, without changing behaviour:
+
+1. `CompanionManager.swift`: `Value of type 'BuddyDictationManager' has no member 'refreshTranscriptionProvider'` (reported around line 2055, but the call may have moved — search the file). `BuddyDictationManager` exposes `transcriptionProviderID` and `setTranscriptionProvider(_:)`. Either add a small `func refreshTranscriptionProvider()` to `BuddyDictationManager` that re-applies the current `transcriptionProviderID` through the existing selection logic, or replace the call with the existing public API — pick whichever is smaller and keeps today's behaviour.
+
+2. `ClickyCodexConfigTemplate.swift`, around lines 364–372, inside `nonisolated enum OpenAIEndpointResolver`:
+   - `Call to main actor-isolated initializer 'init(model:reasoningEffort:workerBaseURL:…)' in a synchronous nonisolated context`
+   - `Main actor-isolated property 'openAICompatibleEndpoint' can not be referenced from a nonisolated context`
+   The default argument `ClickyCodexBackend.configuredWorkerBaseURL()` and the referenced properties belong to main-actor-isolated types. Make the resolver usable from both contexts without forcing every caller onto the main actor: give `OpenAIEndpointResolver` its own nonisolated accessors that read the same `UserDefaults` keys directly (do not call main-actor members from the nonisolated code), or mark the specific `ClickyCodexBackend` accessors `nonisolated` where they only read UserDefaults. Do NOT add `@MainActor` to the resolver if any caller already uses it from a background context — check the call sites first (`BuddyDictationManager.swift` around line 506, `CompanionManager+AIResponsePipeline.swift` around line 801, `OpenAIAPI`, agent session code).
+
+After the change: list edited files, say which of the two strategies you used for the isolation problem and why it is safe for every existing call site, and confirm no other `api.openai.com` hardcode was reintroduced.

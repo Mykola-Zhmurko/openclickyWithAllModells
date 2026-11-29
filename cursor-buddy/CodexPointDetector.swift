@@ -149,12 +149,17 @@ final class CodexPointDetector {
     }
 
     private func runCodex(prompt: String, imageURLs: [URL], workingDirectory: URL) async throws -> String {
+        let resolvedModel = ClickyCodexBackend.resolvedModelID(
+            for: model,
+            workerBaseURL: homeManager.workerBaseURL
+        )
+        homeManager.model = resolvedModel
         _ = try homeManager.prepare(bundle: .main)
         let executable = try CodexRuntimeLocator.codexExecutableURL(bundle: .main)
         let outputURL = workingDirectory.appendingPathComponent("codex-point-response.txt", isDirectory: false)
 
         var arguments = Self.codexExecArguments(
-            model: model,
+            model: resolvedModel,
             imageURLs: imageURLs,
             workingDirectory: workingDirectory,
             outputURL: outputURL,
@@ -170,8 +175,12 @@ final class CodexPointDetector {
                 runtimeExecutableURL: executable
             )
         } catch {
+            let fallbackModel = ClickyCodexBackend.resolvedModelID(
+                for: Self.codexRuntimeCompatibilityFallbackModel,
+                workerBaseURL: homeManager.workerBaseURL
+            )
             guard Self.shouldRetryWithCompatibilityFallback(error),
-                  model != Self.codexRuntimeCompatibilityFallbackModel else {
+                  resolvedModel != fallbackModel else {
                 throw error
             }
 
@@ -180,12 +189,12 @@ final class CodexPointDetector {
                 direction: "error",
                 event: "codex_point_detector.model_fallback",
                 fields: [
-                    "requestedModel": model,
-                    "fallbackModel": Self.codexRuntimeCompatibilityFallbackModel,
+                    "requestedModel": resolvedModel,
+                    "fallbackModel": fallbackModel,
                     "error": error.localizedDescription
                 ]
             )
-            arguments = argumentsWithModel(Self.codexRuntimeCompatibilityFallbackModel, from: arguments)
+            arguments = argumentsWithModel(fallbackModel, from: arguments)
             stdout = try await Self.runCodexProcess(
                 executableURL: executable,
                 arguments: arguments,
@@ -234,7 +243,7 @@ final class CodexPointDetector {
     static func testCodexExecArguments(model: String = "gpt-5.6-sol") -> [String] {
         let directory = URL(fileURLWithPath: "/tmp/OpenClickyCodexPointDetectorTest", isDirectory: true)
         return codexExecArguments(
-            model: model,
+            model: ClickyCodexBackend.resolvedModelID(for: model),
             imageURLs: [directory.appendingPathComponent("screen.jpg", isDirectory: false)],
             workingDirectory: directory,
             outputURL: directory.appendingPathComponent("codex-point-response.txt", isDirectory: false),

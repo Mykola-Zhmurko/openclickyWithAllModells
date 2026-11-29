@@ -33,8 +33,13 @@ extension CompanionManager {
         let timing = activeRequestTiming
         let plannedVoiceAnalysisModelID: String? = {
             let selectedVoiceResponseModel = OpenClickyModelCatalog.voiceResponseModel(withID: selectedModel)
-            guard OpenClickyModelCatalog.isSpeechModelID(selectedVoiceResponseModel.id),
-                  Self.shouldAttachScreenContext(to: transcript) else {
+            guard OpenClickyModelCatalog.isSpeechModelID(selectedVoiceResponseModel.id) else {
+                return nil
+            }
+            if shouldBypassOpenAIRealtimeForLocalAudio {
+                return OpenClickyModelCatalog.voiceAnalysisModel(withID: selectedVoiceResponseModel.id).id
+            }
+            guard Self.shouldAttachScreenContext(to: transcript) else {
                 return nil
             }
             return OpenClickyModelCatalog.voiceAnalysisModel(withID: selectedVoiceResponseModel.id).id
@@ -182,8 +187,11 @@ extension CompanionManager {
                 }
 
                 let hasVisualContext = !labeledImages.isEmpty
-                let isRealtimeResponseModel = OpenClickyModelCatalog.isSpeechModelID(self.selectedModel)
-                let visualAnalysisModelID = isRealtimeResponseModel && hasVisualContext
+                let selectedVoiceResponseModel = OpenClickyModelCatalog.voiceResponseModel(withID: self.selectedModel)
+                let bypassOpenAIRealtime = OpenClickyModelCatalog.isSpeechModelID(selectedVoiceResponseModel.id)
+                    && self.shouldBypassOpenAIRealtimeForLocalAudio
+                let isRealtimeResponseModel = OpenClickyModelCatalog.isSpeechModelID(self.selectedModel) && !bypassOpenAIRealtime
+                let visualAnalysisModelID = ((isRealtimeResponseModel && hasVisualContext) || bypassOpenAIRealtime)
                     ? OpenClickyModelCatalog.voiceAnalysisModel(withID: self.selectedModel).id
                     : self.selectedModel
 
@@ -308,19 +316,15 @@ extension CompanionManager {
                     effectiveModelID: visualAnalysisModelID == self.selectedModel ? nil : visualAnalysisModelID
                 )
                 if visualAnalysisModelID != self.selectedModel {
-                    modelResponseFields["visualAnalysisModel"] = visualAnalysisModelID
+                    modelResponseFields["visualAnalysisModel"] = self.resolvedVoiceResponseModelID(for: visualAnalysisModelID)
                     modelResponseFields["realtimeVisualPathOverride"] = true
                 }
                 let ttsStartedAt = Date()
                 var didMarkAudioStarted = false
 
-                // Open a sentence-pipelined TTS session BEFORE the LLM
-                // call starts. As tokens arrive, we push deltas to the
-                // session, which fires per-sentence TTS requests in
-                // parallel and plays them in order. First audio reaches
-                // the speaker as soon as the FIRST sentence completes,
-                // not after the whole response.
-                let streamingTTSSession = self.voiceTTSClient.beginStreamingResponse {
+                let useSystemVoiceTTS = self.shouldUseSystemVoiceTTSForCustomEndpoint
+                let useLocalMLXAudioTTS = self.shouldUseLocalMLXAudioTTS
+                let markAudioStarted: @MainActor () -> Void = {
                     guard !didMarkAudioStarted else { return }
                     didMarkAudioStarted = true
                     self.voiceState = .responding
@@ -342,6 +346,12 @@ extension CompanionManager {
                     )
                 }
 
+                // Open a sentence-pipelined TTS session BEFORE the LLM
+                // call starts (unless using local mlx-audio WAV playback or system voice).
+                let streamingTTSSession: StreamingTTSSession? = (useSystemVoiceTTS || useLocalMLXAudioTTS)
+                    ? nil
+                    : self.voiceTTSClient.beginStreamingResponse(onPlaybackStarted: markAudioStarted)
+
                 // Schedule the pre-baked filler after a short natural
                 // thinking beat. The first LLM sentence enqueues behind
                 // it via the chain ordering, so the user hears the filler
@@ -350,7 +360,7 @@ extension CompanionManager {
                 // exact text of this filler so Haiku's reply continues
                 // from it instead of restarting.
                 if let chosenFiller {
-                    streamingTTSSession.enqueuePrebakedSamples(chosenFiller.samples)
+                    streamingTTSSession?.enqueuePrebakedSamples(chosenFiller.samples)
                 }
 
                 // Track the cumulative spoken text we've already pushed
@@ -431,7 +441,7 @@ extension CompanionManager {
                         }
                         let delta = String(safeSpoken.dropFirst(emittedSpokenSoFar.count))
                         emittedSpokenSoFar = safeSpoken
-                        streamingTTSSession.appendText(delta)
+                        streamingTTSSession?.appendText(delta)
                     }
                 )
                 // Reassemble the full utterance: filler text (already
@@ -480,7 +490,7 @@ extension CompanionManager {
                     transcript: transcript,
                     source: "voice_response"
                 ) {
-                    streamingTTSSession.cancel()
+                    streamingTTSSession?.cancel()
                     await completeRequest(
                         status: "cancelled",
                         extra: [
@@ -666,11 +676,26 @@ extension CompanionManager {
                        continuationSpoken.count > emittedSpokenSoFar.count {
                         let tailDelta = String(continuationSpoken.dropFirst(emittedSpokenSoFar.count))
                         emittedSpokenSoFar = continuationSpoken
-                        streamingTTSSession.appendText(tailDelta)
+                        streamingTTSSession?.appendText(tailDelta)
                     }
 
+                    let ttsExecutionMethod: String = {
+                        if useLocalMLXAudioTTS { return "LocalMLXAudioTTSClient.speakText" }
+                        if useSystemVoiceTTS { return "AVSpeechSynthesizer.speak" }
+                        return "StreamingTTSSession.finish"
+                    }()
                     do {
-                        try await streamingTTSSession.finish()
+                        if useLocalMLXAudioTTS {
+                            try await self.localMLXAudioTTSClient.speakText(
+                                spokenText,
+                                waitUntilFinished: true,
+                                onPlaybackStarted: markAudioStarted
+                            )
+                        } else if useSystemVoiceTTS {
+                            try await self.speakWithSystemVoice(spokenText, onPlaybackStarted: markAudioStarted)
+                        } else if let streamingTTSSession {
+                            try await streamingTTSSession.finish()
+                        }
                         guard !Task.isCancelled else {
                             await completeRequest(
                                 status: "cancelled",
@@ -693,7 +718,7 @@ extension CompanionManager {
                             timing: timing,
                             extra: [
                                 "executor": "tts",
-                                "executionMethod": "StreamingTTSSession.finish",
+                                "executionMethod": ttsExecutionMethod,
                                 "controller": self.activeTTSControllerName,
                                 "spokenTextLength": spokenText.count
                             ]
@@ -715,7 +740,7 @@ extension CompanionManager {
                             return
                         }
                         ClickyAnalytics.trackTTSError(error: error.localizedDescription)
-                        print("⚠️ ElevenLabs streaming TTS error: \(error)")
+                        print("⚠️ TTS playback error (\(self.activeTTSControllerName)): \(error)")
                         speakResponseFailureFallback(error)
                         self.markRequestStageCompleted(
                             route: "voice.response",
@@ -725,7 +750,7 @@ extension CompanionManager {
                             status: "failed",
                             extra: [
                                 "executor": "tts",
-                                "executionMethod": "StreamingTTSSession.finish",
+                                "executionMethod": ttsExecutionMethod,
                                 "controller": self.activeTTSControllerName,
                                 "error": error.localizedDescription
                             ]
@@ -734,7 +759,7 @@ extension CompanionManager {
                 } else {
                     // No spoken text — discard the streaming session so
                     // its engine tears down cleanly.
-                    streamingTTSSession.cancel()
+                    streamingTTSSession?.cancel()
                 }
                 var completionFields = self.voiceResponseExecutionFields(
                     effectiveModelID: visualAnalysisModelID == self.selectedModel ? nil : visualAnalysisModelID
@@ -782,6 +807,8 @@ extension CompanionManager {
                     event: "voice.response_error",
                     fields: [
                         "transcript": transcript,
+                        "model": self.resolvedVoiceResponseModelID(for: self.selectedModel),
+                        "url": OpenAIEndpointResolver.effectiveBaseURL().absoluteString,
                         "error": error.localizedDescription
                     ]
                 )
@@ -823,7 +850,7 @@ extension CompanionManager {
                 guard let self,
                       self.isTutorModeEnabled,
                       self.voiceState == .idle,
-                      !self.voiceTTSClient.isPlaying,
+                      !self.isAnyTTSPlaying,
                       !self.isTutorObservationInFlight,
                       Date().timeIntervalSince(self.lastVoiceInteractionCompletedAt) >= Self.tutorObservationVoiceCooldown else { return }
 
@@ -891,7 +918,7 @@ extension CompanionManager {
             )
 
             if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                try await voiceTTSClient.speakText(spokenText) {
+                try await speakTextWithActiveTTS(spokenText) {
                     self.voiceState = .responding
                 }
             }
@@ -1035,6 +1062,7 @@ extension CompanionManager {
         onTextChunk: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> String {
         let modelID = OpenClickyModelCatalog.voiceAnalysisModel(withID: selectedModel).id
+        let resolvedModelID = resolvedVoiceResponseModelID(for: modelID)
 
         OpenClickyMessageLogStore.shared.append(
             lane: "visual",
@@ -1042,7 +1070,7 @@ extension CompanionManager {
             event: "visual.workspace.request",
             fields: [
                 "source": source,
-                "model": modelID,
+                "model": resolvedModelID,
                 "imageCount": images.count,
                 "promptLength": userPrompt.count
             ]
@@ -1224,6 +1252,8 @@ extension CompanionManager {
         onTextChunk: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> String {
         let modelOption = OpenClickyModelCatalog.voiceAnalysisModel(withID: model)
+        let endpoint = OpenAIEndpointResolver.resolve(modelID: modelOption.id)
+        let resolvedModelID = endpoint.modelID
         if !OpenClickyModelCatalog.isSpeechModelID(modelOption.id) {
             do {
                 return try await analyzeCodexVoiceResponse(
@@ -1234,6 +1264,8 @@ extension CompanionManager {
                     userPrompt: userPrompt,
                     onTextChunk: onTextChunk
                 )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 guard AppBundleConfiguration.openAIAPIKey() != nil else { throw error }
                 OpenClickyMessageLogStore.shared.append(
@@ -1243,8 +1275,11 @@ extension CompanionManager {
                     fields: [
                         "from": "codex_voice_session",
                         "to": "openai_api_key",
-                        "model": modelOption.id,
-                        "codexModel": OpenClickyModelCatalog.codexVoiceSessionModel(withID: modelOption.id).id,
+                        "url": endpoint.responsesURL.absoluteString,
+                        "model": resolvedModelID,
+                        "codexModel": ClickyCodexBackend.resolvedModelID(
+                            for: OpenClickyModelCatalog.codexVoiceSessionModel(withID: modelOption.id).id
+                        ),
                         "error": error.localizedDescription
                     ]
                 )
@@ -1255,11 +1290,11 @@ extension CompanionManager {
             throw NSError(
                 domain: "OpenAIAPI",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "OpenAI is not configured for this voice analysis request."]
+                userInfo: [NSLocalizedDescriptionKey: "OpenAI is not configured for this voice analysis request (url=\(endpoint.responsesURL.absoluteString), model=\(resolvedModelID))."]
             )
         }
 
-        openAIAPI.model = modelOption.id
+        openAIAPI.model = resolvedModelID
         openAIAPI.maxOutputTokens = modelOption.maxOutputTokens
         let (text, _) = try await openAIAPI.analyzeImageStreaming(
             images: images,
@@ -1280,7 +1315,7 @@ extension CompanionManager {
         onTextChunk: @MainActor @Sendable @escaping (String) -> Void
     ) async throws -> String {
         let modelOption = OpenClickyModelCatalog.codexVoiceSessionModel(withID: model)
-        codexVoiceSession.model = modelOption.id
+        codexVoiceSession.model = ClickyCodexBackend.resolvedModelID(for: modelOption.id)
         let (text, _) = try await codexVoiceSession.analyzeImageStreaming(
             images: images,
             systemPrompt: systemPrompt,
@@ -1346,7 +1381,7 @@ extension CompanionManager {
         switch ttsProvider {
         case .cartesia, .elevenLabs, .microsoftEdge, .deepgram:
             return wordCount >= 6
-        case .openAIRealtime:
+        case .openAIRealtime, .localMLXAudio:
             return false
         }
     }
@@ -1472,8 +1507,15 @@ extension CompanionManager {
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             .lowercased()
         let commandText = SpokenText.normalizedSpokenCommandText(transcript)
+        let cameraTokens: Set<String> = ["camera", "webcam", "cam"]
+        let normalizedTokens = normalized.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        let commandTokens = commandText.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        if normalizedTokens.contains(where: { cameraTokens.contains($0) })
+            || commandTokens.contains(where: { cameraTokens.contains($0) }) {
+            return true
+        }
         let cameraPhrases = [
-            "camera", "webcam", "cam", "through the camera", "from the camera",
+            "through the camera", "from the camera",
             "what am i holding", "what is this object", "what's this object",
             "what is in my hand", "what's in my hand", "on my desk", "behind me",
             "in the room", "in front of me", "scan this", "read this label",
@@ -1484,7 +1526,43 @@ extension CompanionManager {
 
     private func captureCameraFrameForVoiceResponseIfAvailable(transcript: String) async -> OpenClickyCameraFrame? {
         let userEnabledCameraContext = UserDefaults.standard.bool(forKey: AppBundleConfiguration.userCameraVoiceContextEnabledDefaultsKey)
-        guard userEnabledCameraContext || Self.shouldAttachCameraContext(to: transcript) else { return nil }
+        let explicitCameraRequest = Self.shouldAttachCameraContext(to: transcript)
+        guard userEnabledCameraContext || explicitCameraRequest else { return nil }
+
+        // Check authorization status directly without instantiating
+        // OpenClickyCameraCaptureController.shared so normal voice turns never
+        // trigger camera discovery or a camera permission prompt.
+        let authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        if !explicitCameraRequest && authorizationStatus != .authorized {
+            OpenClickyMessageLogStore.shared.append(
+                lane: "voice",
+                direction: "error",
+                event: "voice.camera_context_unavailable",
+                fields: [
+                    "error": "Camera permission is not authorized for passive voice camera context.",
+                    "authorizationStatus": OpenClickyCameraCaptureController.authorizationStatusDescription(authorizationStatus),
+                    "userEnabledCameraContext": userEnabledCameraContext,
+                    "explicitCameraRequest": explicitCameraRequest
+                ]
+            )
+            return nil
+        }
+
+        if explicitCameraRequest && (authorizationStatus == .denied || authorizationStatus == .restricted) {
+            OpenClickyMessageLogStore.shared.append(
+                lane: "voice",
+                direction: "error",
+                event: "voice.camera_context_unavailable",
+                fields: [
+                    "error": OpenClickyCameraCaptureController.permissionErrorMessage(for: authorizationStatus),
+                    "authorizationStatus": OpenClickyCameraCaptureController.authorizationStatusDescription(authorizationStatus),
+                    "userEnabledCameraContext": userEnabledCameraContext,
+                    "explicitCameraRequest": explicitCameraRequest
+                ]
+            )
+            return nil
+        }
+
         do {
             return try await OpenClickyCameraCaptureController.shared.captureJPEGFrame(labelPrefix: "camera context")
         } catch {
@@ -1494,7 +1572,9 @@ extension CompanionManager {
                 event: "voice.camera_context_unavailable",
                 fields: [
                     "error": error.localizedDescription,
-                    "userEnabledCameraContext": userEnabledCameraContext
+                    "authorizationStatus": OpenClickyCameraCaptureController.authorizationStatusDescription(),
+                    "userEnabledCameraContext": userEnabledCameraContext,
+                    "explicitCameraRequest": explicitCameraRequest
                 ]
             )
             return nil
@@ -1576,7 +1656,7 @@ extension CompanionManager {
                 onTextChunk: onTextChunk
             )
         case .codexCLI:
-            let detector = CodexPointDetector(model: selectedPointingModel.id)
+            let detector = CodexPointDetector(model: ClickyCodexBackend.resolvedModelID(for: selectedPointingModel.id))
             let text = try await detector.detectPointTag(
                 screenshotData: image.data,
                 screenshotLabel: image.label,
@@ -1588,7 +1668,7 @@ extension CompanionManager {
             onTextChunk(text)
             return text
         case .openAIResponses:
-            openAIAPI.model = selectedPointingModel.id
+            openAIAPI.model = OpenAIEndpointResolver.resolve(modelID: selectedPointingModel.id).modelID
             let (text, _) = try await openAIAPI.analyzeImage(
                 images: [image],
                 systemPrompt: systemPrompt,
@@ -1612,7 +1692,7 @@ extension CompanionManager {
         let pointingModel = OpenClickyModelCatalog.computerUseModel(withID: selectedComputerUseModelID)
         if pointingModel.provider == .openAI,
            OpenClickyModelCatalog.isSpeechModelID(pointingModel.id) {
-            return .openAIRealtime
+            return OpenAIEndpointResolver.usesCustomBaseURL() ? .openAIResponses : .openAIRealtime
         }
 
         switch pointingModel.provider {
@@ -1656,7 +1736,7 @@ extension CompanionManager {
                 displayHeightInPoints: targetScreenCapture.displayHeightInPoints
             )
         case .codex:
-            let detector = CodexPointDetector(model: selectedPointingModel.id)
+            let detector = CodexPointDetector(model: ClickyCodexBackend.resolvedModelID(for: selectedPointingModel.id))
             displayLocalLocation = await detector.detectDisplayLocalPoint(
                 screenshotData: targetScreenCapture.imageData,
                 screenshotLabel: targetScreenCapture.label,
@@ -1792,7 +1872,7 @@ extension CompanionManager {
         transientHideTask?.cancel()
         transientHideTask = Task {
             // Wait for TTS audio to finish playing
-            while voiceTTSClient.isPlaying {
+            while isAnyTTSPlaying {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled else { return }
             }
@@ -1865,6 +1945,8 @@ extension CompanionManager {
                 return "Anthropic is not configured. Set the Anthropic API key and relaunch."
             }
             return "Claude returned an error. Check the app log for the exact response."
+        case "LocalMLXAudioTTS", "LocalMLXAudioSTT":
+            return nsError.localizedDescription
         case "ElevenLabsTTS":
             return "Voice playback failed, but the Claude response completed. Check the app log for the TTS error."
         case "DeepgramTTS":

@@ -45,11 +45,11 @@ nonisolated enum OpenClickyProfileCatalog {
     static let local = OpenClickyProfile(
         id: "local",
         displayName: "Local",
-        sttProvider: BuddyTranscriptionProviderID.parakeet.rawValue,
+        sttProvider: BuddyTranscriptionProviderID.localMLXAudio.rawValue,
         // Anthropic provider -> Claude Agent SDK first (local Code sign-in,
         // no per-token key) per the money rule. Fable keeps it fast/cheap.
         responseModelID: OpenClickyModelCatalog.defaultAnthropicResponseModelID,
-        ttsProvider: OpenClickyTTSProvider.microsoftEdge.rawValue,
+        ttsProvider: OpenClickyTTSProvider.localMLXAudio.rawValue,
         activationMode: OpenClickyVoiceActivationMode.pushToTalk.rawValue,
         ttsVoiceID: nil,
         agentModelID: nil
@@ -117,6 +117,8 @@ nonisolated enum OpenClickyProfileCatalog {
     /// Maps a TTS provider raw value to its provider-specific voice key.
     private static func ttsVoiceDefaultsKey(for ttsProvider: String) -> String {
         switch OpenClickyTTSProvider(rawValue: ttsProvider) {
+        case .localMLXAudio:
+            return AppBundleConfiguration.userLocalAudioTTSVoiceDefaultsKey
         case .elevenLabs:
             return AppBundleConfiguration.userElevenLabsVoiceIDDefaultsKey
         case .cartesia:
@@ -128,7 +130,7 @@ nonisolated enum OpenClickyProfileCatalog {
         case .deepgram:
             return AppBundleConfiguration.userDeepgramTTSVoiceDefaultsKey
         case .none:
-            return AppBundleConfiguration.userElevenLabsVoiceIDDefaultsKey
+            return AppBundleConfiguration.userLocalAudioTTSVoiceDefaultsKey
         }
     }
 }

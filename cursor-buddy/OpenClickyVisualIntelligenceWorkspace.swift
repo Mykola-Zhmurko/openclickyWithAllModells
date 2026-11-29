@@ -276,10 +276,12 @@ struct OpenClickyVisualIntelligenceWorkspaceView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 } else {
                     VStack(spacing: 10) {
-                        Image(systemName: cameraController.authorizationStatus == .denied ? "camera.badge.ellipsis" : "camera")
+                        let isBlocked = cameraController.authorizationStatus == .denied
+                            || cameraController.authorizationStatus == .restricted
+                        Image(systemName: isBlocked ? "camera.badge.ellipsis" : "camera")
                             .font(.system(size: 34, weight: .semibold))
                             .foregroundColor(DS.Colors.textTertiary)
-                        Text(cameraController.authorizationStatus == .denied ? "Camera permission needed" : "Start camera preview")
+                        Text(isBlocked ? "Camera permission needed" : "Start camera preview")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(DS.Colors.textSecondary)
                     }
@@ -302,7 +304,7 @@ struct OpenClickyVisualIntelligenceWorkspaceView: View {
                     Text(camera.displayName).tag(camera.id)
                 }
                 if cameraController.availableCameras.isEmpty {
-                    Text("No camera found").tag("")
+                    Text(cameraController.isAuthorized ? "No camera found" : "Camera access needed").tag("")
                 }
             }
             .pickerStyle(.menu)
@@ -327,7 +329,7 @@ struct OpenClickyVisualIntelligenceWorkspaceView: View {
                 .buttonStyle(.bordered)
 
                 Button("Refresh devices") {
-                    cameraController.refreshAvailableCameras()
+                    cameraController.refreshAvailableCameras(reportUnauthorized: true)
                 }
                 .buttonStyle(.bordered)
 
@@ -489,6 +491,15 @@ struct OpenClickyVisualIntelligenceWorkspaceView: View {
                 cameraAnalysisText = response.trimmingCharacters(in: .whitespacesAndNewlines)
             } catch {
                 cameraAnalysisError = error.localizedDescription
+                OpenClickyMessageLogStore.shared.append(
+                    lane: "visual",
+                    direction: "error",
+                    event: "visual.camera_analysis_failed",
+                    fields: [
+                        "error": error.localizedDescription,
+                        "authorizationStatus": OpenClickyCameraCaptureController.authorizationStatusDescription()
+                    ]
+                )
             }
             isAnalyzingCamera = false
         }
@@ -582,7 +593,6 @@ final class OpenClickyMeetingNotesController: ObservableObject {
     @Published private(set) var snapshotCount = 0
 
     private weak var companionManager: CompanionManager?
-    private let cameraController = OpenClickyCameraCaptureController.shared
     private let systemAudioCaptureController = OpenClickySystemAudioCaptureController()
     private let audioEngine = AVAudioEngine()
     private var activeMicrophoneTranscriptionSession: (any BuddyStreamingTranscriptionSession)?
@@ -622,7 +632,40 @@ final class OpenClickyMeetingNotesController: ObservableObject {
                 statusText = "Starting capture…"
 
                 if includeCamera {
-                    cameraController.startCaptureSession()
+                    let cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
+                    if cameraStatus == .denied || cameraStatus == .restricted {
+                        let message = OpenClickyCameraCaptureController.permissionErrorMessage(for: cameraStatus)
+                        lastErrorMessage = message
+                        OpenClickyMessageLogStore.shared.append(
+                            lane: "visual",
+                            direction: "error",
+                            event: "meeting_notes.camera_unavailable",
+                            fields: [
+                                "error": message,
+                                "authorizationStatus": OpenClickyCameraCaptureController.authorizationStatusDescription(cameraStatus)
+                            ]
+                        )
+                    } else {
+                        let cameraController = OpenClickyCameraCaptureController.shared
+                        let granted = await cameraController.requestCameraAccessIfNeeded()
+                        if granted {
+                            cameraController.startCaptureSession()
+                        } else {
+                            let updatedStatus = AVCaptureDevice.authorizationStatus(for: .video)
+                            let message = cameraController.lastErrorMessage
+                                ?? OpenClickyCameraCaptureController.permissionErrorMessage(for: updatedStatus)
+                            lastErrorMessage = message
+                            OpenClickyMessageLogStore.shared.append(
+                                lane: "visual",
+                                direction: "error",
+                                event: "meeting_notes.camera_unavailable",
+                                fields: [
+                                    "error": message,
+                                    "authorizationStatus": OpenClickyCameraCaptureController.authorizationStatusDescription(updatedStatus)
+                                ]
+                            )
+                        }
+                    }
                 }
                 if includeMicrophone {
                     try await startMicrophoneCapture(in: folder)
@@ -695,9 +738,36 @@ final class OpenClickyMeetingNotesController: ObservableObject {
             do {
                 var images: [(data: Data, label: String)] = []
                 if includeCamera {
-                    if let cameraFrame = try? await cameraController.captureJPEGFrame(labelPrefix: "meeting camera") {
-                        images.append((data: cameraFrame.data, label: cameraFrame.label))
-                        try? saveSnapshot(data: cameraFrame.data, prefix: "camera")
+                    let cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
+                    if cameraStatus == .denied || cameraStatus == .restricted {
+                        let message = OpenClickyCameraCaptureController.permissionErrorMessage(for: cameraStatus)
+                        lastErrorMessage = message
+                        OpenClickyMessageLogStore.shared.append(
+                            lane: "visual",
+                            direction: "error",
+                            event: "meeting_notes.camera_capture_failed",
+                            fields: [
+                                "error": message,
+                                "authorizationStatus": OpenClickyCameraCaptureController.authorizationStatusDescription(cameraStatus)
+                            ]
+                        )
+                    } else {
+                        do {
+                            let cameraFrame = try await OpenClickyCameraCaptureController.shared.captureJPEGFrame(labelPrefix: "meeting camera")
+                            images.append((data: cameraFrame.data, label: cameraFrame.label))
+                            try? saveSnapshot(data: cameraFrame.data, prefix: "camera")
+                        } catch {
+                            lastErrorMessage = error.localizedDescription
+                            OpenClickyMessageLogStore.shared.append(
+                                lane: "visual",
+                                direction: "error",
+                                event: "meeting_notes.camera_capture_failed",
+                                fields: [
+                                    "error": error.localizedDescription,
+                                    "authorizationStatus": OpenClickyCameraCaptureController.authorizationStatusDescription()
+                                ]
+                            )
+                        }
                     }
                 }
                 if includeScreen {

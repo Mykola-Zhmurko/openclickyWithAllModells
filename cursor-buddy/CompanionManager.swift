@@ -55,6 +55,31 @@ private struct OpenClickyPendingVisualGuidanceCalibrationAnchor {
     let createdAt: Date
 }
 
+private nonisolated final class CompanionSystemVoiceSynthesizerDelegate: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+    weak var owner: CompanionManager?
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        let utteranceID = ObjectIdentifier(utterance)
+        Task { @MainActor [weak owner] in
+            owner?.handleSystemVoiceDidStart(utteranceID: utteranceID)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let utteranceID = ObjectIdentifier(utterance)
+        Task { @MainActor [weak owner] in
+            owner?.handleSystemVoiceDidFinish(utteranceID: utteranceID)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        let utteranceID = ObjectIdentifier(utterance)
+        Task { @MainActor [weak owner] in
+            owner?.handleSystemVoiceDidFinish(utteranceID: utteranceID)
+        }
+    }
+}
+
 @MainActor
 final class CursorOverlayState: ObservableObject {
     @Published var voiceState: CompanionVoiceState = .idle
@@ -471,6 +496,9 @@ final class CompanionManager: ObservableObject {
     let cursorOverlayState = CursorOverlayState()
     @Published var voiceState: CompanionVoiceState = .idle {
         didSet {
+            if voiceState != .idle, NSApp.isHidden {
+                NSApp.unhideWithoutActivation()
+            }
             cursorOverlayState.voiceState = voiceState
             notchCaptureWindowManager.updateVoiceState(Self.notchVoicePhase(for: voiceState), audioPowerLevel: currentAudioPowerLevel)
             if voiceState == .idle, oldValue != .idle {
@@ -654,9 +682,10 @@ final class CompanionManager: ObservableObject {
 
     lazy var openAIAPI: OpenAIAPI = {
         let modelOption = OpenClickyModelCatalog.voiceAnalysisModel(withID: selectedModel)
+        let endpoint = OpenAIEndpointResolver.resolve(modelID: modelOption.id)
         return OpenAIAPI(
             apiKey: Self.openAIAPIKey,
-            model: modelOption.id,
+            model: endpoint.modelID,
             maxOutputTokens: modelOption.maxOutputTokens
         )
     }()
@@ -668,7 +697,10 @@ final class CompanionManager: ObservableObject {
 
     lazy var codexVoiceSession: CodexVoiceSession = {
         let modelOption = OpenClickyModelCatalog.codexVoiceSessionModel(withID: selectedModel)
-        return CodexVoiceSession(model: modelOption.id, homeManager: codexHomeManager)
+        return CodexVoiceSession(
+            model: ClickyCodexBackend.resolvedModelID(for: modelOption.id),
+            homeManager: codexHomeManager
+        )
     }()
 
     private lazy var elevenLabsTTSClient: ElevenLabsTTSClient = {
@@ -777,6 +809,8 @@ final class CompanionManager: ObservableObject {
 
     @MainActor
     private func warmRealtimeVoiceInputIfNeeded(reason: String) {
+        guard selectedTTSProvider != .localMLXAudio else { return }
+        guard !shouldBypassOpenAIRealtimeForCustomEndpoint else { return }
         guard !hasCompletedRealtimeVoiceInputWarmupThisLaunch,
               realtimeVoiceInputWarmupTask == nil else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
@@ -823,43 +857,59 @@ final class CompanionManager: ObservableObject {
         }
     }
 
+    let localMLXAudioServerController = LocalMLXAudioServerController.shared
+
+    lazy var localMLXAudioTTSClient: LocalMLXAudioTTSClient = {
+        LocalMLXAudioTTSClient()
+    }()
+
     private lazy var microsoftEdgeTTSClient: MicrosoftEdgeTTSClient = {
         return MicrosoftEdgeTTSClient(
             voiceID: AppBundleConfiguration.microsoftEdgeVoiceID()
         )
     }()
 
-    lazy var openAIRealtimeSpeechClient: OpenAIRealtimeSpeechClient = {
-        return OpenAIRealtimeSpeechClient(
+    private var _openAIRealtimeSpeechClient: OpenAIRealtimeSpeechClient?
+    var openAIRealtimeSpeechClient: OpenAIRealtimeSpeechClient {
+        if let existing = _openAIRealtimeSpeechClient {
+            return existing
+        }
+        let created = OpenAIRealtimeSpeechClient(
             apiKey: AppBundleConfiguration.openAIAPIKey(),
             model: selectedSpeechModel,
             voiceID: AppBundleConfiguration.openAIRealtimeVoiceID()
         )
-    }()
+        _openAIRealtimeSpeechClient = created
+        return created
+    }
 
-    private lazy var deepgramVoiceAgentClient: DeepgramVoiceAgentClient = {
-        return DeepgramVoiceAgentClient(
+    private var _deepgramVoiceAgentClient: DeepgramVoiceAgentClient?
+    private var deepgramVoiceAgentClient: DeepgramVoiceAgentClient {
+        if let existing = _deepgramVoiceAgentClient {
+            return existing
+        }
+        let created = DeepgramVoiceAgentClient(
             apiKey: AppBundleConfiguration.deepgramAPIKey(),
             voiceID: AppBundleConfiguration.deepgramTTSVoice(),
             thinkModel: AppBundleConfiguration.deepgramVoiceAgentThinkModel()
         )
-    }()
+        _deepgramVoiceAgentClient = created
+        return created
+    }
+
+    var isOpenAIRealtimeSpeechPlaying: Bool {
+        _openAIRealtimeSpeechClient?.isPlaying ?? false
+    }
+
+    var isDeepgramVoiceAgentPlaying: Bool {
+        _deepgramVoiceAgentClient?.isPlaying ?? false
+    }
 
     /// Currently selected playback engine. Persisted to UserDefaults under
     /// `openClickyTTSProvider` for compatibility with earlier builds.
-    @Published var selectedTTSProvider: OpenClickyTTSProvider = {
-        let migrationKey = "openClickyRealtimeSpeechPlaybackMigrationV1"
-        let explicitSpeechModel = UserDefaults.standard.string(forKey: "openClickySpeechModel")
-        let rawPlaybackEngine = UserDefaults.standard.string(forKey: AppBundleConfiguration.userTTSProviderDefaultsKey)
-        if explicitSpeechModel != nil,
-           rawPlaybackEngine != OpenClickyTTSProvider.openAIRealtime.rawValue,
-           !UserDefaults.standard.bool(forKey: migrationKey) {
-            UserDefaults.standard.set(OpenClickyTTSProvider.openAIRealtime.rawValue, forKey: AppBundleConfiguration.userTTSProviderDefaultsKey)
-            UserDefaults.standard.set(true, forKey: migrationKey)
-            return .openAIRealtime
-        }
-        return OpenClickyTTSProvider.resolve(AppBundleConfiguration.ttsProviderRaw())
-    }()
+    @Published var selectedTTSProvider: OpenClickyTTSProvider = OpenClickyTTSProvider.resolve(
+        AppBundleConfiguration.ttsProviderRaw()
+    )
 
     /// Realtime speech/audio model selection. This is deliberately separate
     /// from `selectedModel`, which chooses the text reasoning model for
@@ -870,10 +920,10 @@ final class CompanionManager: ObservableObject {
 
     /// Active TTS client for the current provider. All voice playback
     /// paths route through this — voice response, completion narration,
-    /// short system responses, filler library. Switching providers in
-    /// Settings takes effect on the next utterance.
+    /// short system responses.
     var voiceTTSClient: any OpenClickyTTSClient {
         switch selectedTTSProvider {
+        case .localMLXAudio: return localMLXAudioTTSClient
         case .openAIRealtime: return openAIRealtimeSpeechClient
         case .elevenLabs: return elevenLabsTTSClient
         case .cartesia:   return cartesiaTTSClient
@@ -886,7 +936,11 @@ final class CompanionManager: ObservableObject {
     /// `markRequestStageCompleted` so request logs report the provider
     /// that actually handled the audio (not a hardcoded "ElevenLabs").
     var activeTTSControllerName: String {
+        if shouldUseSystemVoiceTTSForCustomEndpoint {
+            return "AVSpeechSynthesizer"
+        }
         switch selectedTTSProvider {
+        case .localMLXAudio: return "LocalMLXAudioTTSClient"
         case .openAIRealtime: return "OpenAIRealtimeSpeechClient"
         case .elevenLabs: return "ElevenLabsTTSClient"
         case .cartesia:   return "CartesiaTTSClient"
@@ -896,7 +950,11 @@ final class CompanionManager: ObservableObject {
     }
 
     private var activeTTSExecutionMethodSpeakText: String {
+        if shouldUseSystemVoiceTTSForCustomEndpoint {
+            return "AVSpeechSynthesizer.speak"
+        }
         switch selectedTTSProvider {
+        case .localMLXAudio: return "LocalMLXAudioTTSClient.speakText"
         case .openAIRealtime: return "OpenAIRealtimeSpeechClient.speakText"
         case .elevenLabs: return "ElevenLabsTTSClient.speakText"
         case .cartesia:   return "CartesiaTTSClient.speakText"
@@ -906,13 +964,166 @@ final class CompanionManager: ObservableObject {
     }
 
     var activeTTSExecutionMethodBeginStreaming: String {
+        if shouldUseSystemVoiceTTSForCustomEndpoint {
+            return "AVSpeechSynthesizer.speak"
+        }
         switch selectedTTSProvider {
+        case .localMLXAudio: return "LocalMLXAudioTTSClient.speakText"
         case .openAIRealtime: return "OpenAIRealtimeSpeechClient.beginStreamingResponse"
         case .elevenLabs: return "ElevenLabsTTSClient.beginStreamingResponse"
         case .cartesia:   return "CartesiaTTSClient.beginStreamingResponse"
         case .deepgram:   return "DeepgramTTSClient.beginStreamingResponse"
         case .microsoftEdge: return "MicrosoftEdgeTTSClient.beginStreamingResponse"
         }
+    }
+
+    var isLocalMLXAudioProviderSelected: Bool {
+        selectedTTSProvider == .localMLXAudio
+            || buddyDictationManager.transcriptionProviderID == BuddyTranscriptionProviderID.localMLXAudio.rawValue
+    }
+
+    func syncLocalMLXAudioServerLifecycle() {
+        if isLocalMLXAudioProviderSelected {
+            localMLXAudioServerController.ensureStarted()
+        } else {
+            localMLXAudioServerController.stop(reason: "provider_switched")
+        }
+    }
+
+    func startLocalAudioServer() {
+        localMLXAudioServerController.ensureStarted()
+    }
+
+    func stopLocalAudioServer() {
+        localMLXAudioServerController.stop(reason: "explicit_stop")
+    }
+
+    func restartLocalAudioServer() {
+        localMLXAudioServerController.restart()
+    }
+
+    func setLocalAudioPythonPath(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: AppBundleConfiguration.userLocalAudioPythonPathDefaultsKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: AppBundleConfiguration.userLocalAudioPythonPathDefaultsKey)
+        }
+        objectWillChange.send()
+    }
+
+    func setLocalAudioHost(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: AppBundleConfiguration.userLocalAudioHostDefaultsKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: AppBundleConfiguration.userLocalAudioHostDefaultsKey)
+        }
+        syncLocalAudioBaseURLFromHostAndPort(
+            hostOverride: trimmed.isEmpty ? AppBundleConfiguration.defaultLocalAudioHost : trimmed,
+            portOverride: nil
+        )
+        buddyDictationManager.refreshTranscriptionProvider()
+        objectWillChange.send()
+    }
+
+    func setLocalAudioPort(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: AppBundleConfiguration.userLocalAudioPortDefaultsKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: AppBundleConfiguration.userLocalAudioPortDefaultsKey)
+        }
+        let portOverride: Int?
+        if trimmed.isEmpty {
+            portOverride = AppBundleConfiguration.defaultLocalAudioPort
+        } else if let parsed = Int(trimmed), (1...65535).contains(parsed) {
+            portOverride = parsed
+        } else {
+            portOverride = nil
+        }
+        syncLocalAudioBaseURLFromHostAndPort(hostOverride: nil, portOverride: portOverride)
+        buddyDictationManager.refreshTranscriptionProvider()
+        objectWillChange.send()
+    }
+
+    private func syncLocalAudioBaseURLFromHostAndPort(hostOverride: String?, portOverride: Int?) {
+        let hasHost = UserDefaults.standard.string(forKey: AppBundleConfiguration.userLocalAudioHostDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasPort = UserDefaults.standard.string(forKey: AppBundleConfiguration.userLocalAudioPortDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+
+        if !hasHost && !hasPort {
+            UserDefaults.standard.removeObject(forKey: AppBundleConfiguration.userLocalAudioBaseURLDefaultsKey)
+            return
+        }
+
+        let host = hostOverride ?? AppBundleConfiguration.localAudioHost()
+        let port = portOverride ?? AppBundleConfiguration.localAudioPort()
+        let baseURL = AppBundleConfiguration.localAudioBaseURLString(host: host, port: port)
+        UserDefaults.standard.set(baseURL, forKey: AppBundleConfiguration.userLocalAudioBaseURLDefaultsKey)
+    }
+
+    func setLocalAudioBaseURL(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: AppBundleConfiguration.userLocalAudioBaseURLDefaultsKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: AppBundleConfiguration.userLocalAudioBaseURLDefaultsKey)
+        }
+        buddyDictationManager.refreshTranscriptionProvider()
+        objectWillChange.send()
+    }
+
+    func setLocalAudioTTSModelID(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: AppBundleConfiguration.userLocalAudioTTSModelIDDefaultsKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: AppBundleConfiguration.userLocalAudioTTSModelIDDefaultsKey)
+        }
+        objectWillChange.send()
+    }
+
+    func setLocalAudioTTSVoice(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: AppBundleConfiguration.userLocalAudioTTSVoiceDefaultsKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: AppBundleConfiguration.userLocalAudioTTSVoiceDefaultsKey)
+        }
+        objectWillChange.send()
+    }
+
+    func setLocalAudioSTTModelID(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: AppBundleConfiguration.userLocalAudioSTTModelIDDefaultsKey)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: AppBundleConfiguration.userLocalAudioSTTModelIDDefaultsKey)
+        }
+        buddyDictationManager.refreshTranscriptionProvider()
+        objectWillChange.send()
+    }
+
+    func testLocalAudioTTS() async -> Result<String, Error> {
+        if case .failure(let error) = await localMLXAudioServerController.awaitReadyForRequest() {
+            return .failure(error)
+        }
+        switch await localMLXAudioTTSClient.testConnection() {
+        case .success(let summary):
+            return .success(summary)
+        case .failure(let error):
+            let diagnostics = localMLXAudioServerController.diagnosticsSummary
+            let message = diagnostics.isEmpty
+                ? error.localizedDescription
+                : "\(error.localizedDescription)\n\nServer: \(diagnostics)"
+            return .failure(LocalMLXAudioTTSError(code: LocalMLXAudioTTSError.httpFailureCode, message: message))
+        }
+    }
+
+    func testLocalAudioSTT() async -> Result<String, Error> {
+        await LocalMLXAudioTranscriptionProvider.testConnection()
     }
 
     func setDeepgramTTSVoice(_ voice: String) {
@@ -948,7 +1159,15 @@ final class CompanionManager: ObservableObject {
     }
 
     func setTTSProvider(_ provider: OpenClickyTTSProvider) {
-        guard selectedTTSProvider != provider else { return }
+        let resolvedProvider = OpenClickyTTSProvider.resolve(provider.rawValue)
+        guard selectedTTSProvider != resolvedProvider else {
+            if resolvedProvider == .localMLXAudio {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncLocalMLXAudioServerLifecycle()
+                }
+            }
+            return
+        }
         // Defer the @Published mutation to the next runloop tick — the
         // SwiftUI Picker invokes this from within a view update, and
         // setting `selectedTTSProvider` synchronously triggers a publish
@@ -956,28 +1175,29 @@ final class CompanionManager: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.voiceTTSClient.stopPlayback()
-            self.selectedTTSProvider = provider
-            UserDefaults.standard.set(provider.rawValue, forKey: AppBundleConfiguration.userTTSProviderDefaultsKey)
-            if provider == .deepgram {
+            self.stopSystemVoiceSpeech()
+            self.selectedTTSProvider = resolvedProvider
+            UserDefaults.standard.set(resolvedProvider.rawValue, forKey: AppBundleConfiguration.userTTSProviderDefaultsKey)
+            if resolvedProvider == .deepgram {
                 self.invalidateDeepgramTTSClient(reason: "tts_provider_switched")
             }
-            self.voiceTTSClient.warmUpConnection()
-            FillerPhraseLibrary.shared.prepare(client: self.voiceTTSClient)
+            if resolvedProvider != .localMLXAudio && !self.shouldUseSystemVoiceTTSForCustomEndpoint {
+                self.voiceTTSClient.warmUpConnection()
+                FillerPhraseLibrary.shared.prepare(client: self.voiceTTSClient)
+            }
+            self.syncLocalMLXAudioServerLifecycle()
         }
     }
 
     func setSelectedSpeechModel(_ model: String) {
         let resolvedModel = OpenClickyModelCatalog.speechModel(withID: model).id
-        guard selectedSpeechModel != resolvedModel else {
+        selectedSpeechModel = resolvedModel
+        UserDefaults.standard.set(resolvedModel, forKey: "openClickySpeechModel")
+        if selectedTTSProvider != .localMLXAudio {
+            openAIRealtimeSpeechClient.model = resolvedModel
             setTTSProvider(.openAIRealtime)
             warmRealtimeVoiceInputIfNeeded(reason: "speech_model_selected")
-            return
         }
-        selectedSpeechModel = resolvedModel
-        openAIRealtimeSpeechClient.model = resolvedModel
-        UserDefaults.standard.set(resolvedModel, forKey: "openClickySpeechModel")
-        setTTSProvider(.openAIRealtime)
-        warmRealtimeVoiceInputIfNeeded(reason: "speech_model_selected")
     }
 
     func setOpenAIRealtimeVoiceID(_ voiceID: String) {
@@ -991,7 +1211,7 @@ final class CompanionManager: ObservableObject {
             apiKey: AppBundleConfiguration.openAIAPIKey(),
             voiceID: AppBundleConfiguration.openAIRealtimeVoiceID()
         )
-        if selectedTTSProvider == .openAIRealtime {
+        if selectedTTSProvider == .openAIRealtime && !shouldBypassOpenAIRealtimeForCustomEndpoint {
             FillerPhraseLibrary.shared.prepare(client: openAIRealtimeSpeechClient)
         }
     }
@@ -1388,9 +1608,135 @@ final class CompanionManager: ObservableObject {
     var currentVoiceResponseRequestID: String?
     var currentVoiceResponseCompletionToken: UUID?
     var currentVoiceResponseCancellationHandler: ((String) -> Void)?
-    // System-voice fallback removed. We never speak through
-    // AVSpeechSynthesizer — failures stay silent and surface only in
-    // the response card and logs.
+    // System-voice TTS (AVSpeechSynthesizer) is used ONLY when a custom
+    // OpenAI-compatible endpoint is configured and OpenAI Realtime TTS
+    // cannot run without an OpenAI key. Error fallbacks remain silent.
+    private var systemVoiceSynthesizer: AVSpeechSynthesizer?
+    private let systemVoiceSynthesizerDelegate = CompanionSystemVoiceSynthesizerDelegate()
+    private var systemVoiceContinuation: CheckedContinuation<Void, Never>?
+    private var systemVoiceOnPlaybackStarted: (() -> Void)?
+    private var systemVoiceDidNotifyStart: Bool = false
+    private var activeSystemVoiceUtteranceID: ObjectIdentifier?
+    private var systemVoiceSpeechGeneration: UInt64 = 0
+    private(set) var isSystemVoiceSpeaking: Bool = false
+
+    var shouldBypassOpenAIRealtimeForCustomEndpoint: Bool {
+        OpenAIEndpointResolver.usesCustomBaseURL()
+    }
+
+    var shouldUseLocalMLXAudioTTS: Bool {
+        selectedTTSProvider == .localMLXAudio
+    }
+
+    var shouldBypassOpenAIRealtimeForLocalAudio: Bool {
+        shouldUseLocalMLXAudioTTS || shouldBypassOpenAIRealtimeForCustomEndpoint
+    }
+
+    var shouldUseSystemVoiceTTSForCustomEndpoint: Bool {
+        guard !shouldUseLocalMLXAudioTTS else { return false }
+        return shouldBypassOpenAIRealtimeForCustomEndpoint && selectedTTSProvider == .openAIRealtime
+    }
+
+    var isAnyTTSPlaying: Bool {
+        voiceTTSClient.isPlaying || isSystemVoiceSpeaking
+    }
+
+    fileprivate func handleSystemVoiceDidStart(utteranceID: ObjectIdentifier) {
+        guard activeSystemVoiceUtteranceID == utteranceID,
+              isSystemVoiceSpeaking,
+              !systemVoiceDidNotifyStart else { return }
+        systemVoiceDidNotifyStart = true
+        systemVoiceOnPlaybackStarted?()
+    }
+
+    fileprivate func handleSystemVoiceDidFinish(utteranceID: ObjectIdentifier) {
+        guard activeSystemVoiceUtteranceID == utteranceID else { return }
+        activeSystemVoiceUtteranceID = nil
+        isSystemVoiceSpeaking = false
+        systemVoiceOnPlaybackStarted = nil
+        systemVoiceDidNotifyStart = false
+        if let continuation = systemVoiceContinuation {
+            systemVoiceContinuation = nil
+            continuation.resume()
+        }
+    }
+
+    func stopSystemVoiceSpeech() {
+        systemVoiceSpeechGeneration &+= 1
+        activeSystemVoiceUtteranceID = nil
+        isSystemVoiceSpeaking = false
+        systemVoiceOnPlaybackStarted = nil
+        systemVoiceDidNotifyStart = false
+        if let synthesizer = systemVoiceSynthesizer, synthesizer.isSpeaking || synthesizer.isPaused {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        if let continuation = systemVoiceContinuation {
+            systemVoiceContinuation = nil
+            continuation.resume()
+        }
+    }
+
+    func speakWithSystemVoice(
+        _ text: String,
+        onPlaybackStarted: (() -> Void)? = nil
+    ) async throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        stopSystemVoiceSpeech()
+        let generation = systemVoiceSpeechGeneration
+        isSystemVoiceSpeaking = true
+        systemVoiceDidNotifyStart = false
+        systemVoiceOnPlaybackStarted = onPlaybackStarted
+
+        let synthesizer: AVSpeechSynthesizer
+        if let existing = systemVoiceSynthesizer {
+            synthesizer = existing
+        } else {
+            let created = AVSpeechSynthesizer()
+            systemVoiceSynthesizerDelegate.owner = self
+            created.delegate = systemVoiceSynthesizerDelegate
+            systemVoiceSynthesizer = created
+            synthesizer = created
+        }
+
+        let utterance = AVSpeechUtterance(string: trimmed)
+        let utteranceID = ObjectIdentifier(utterance)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard self.systemVoiceSpeechGeneration == generation, !Task.isCancelled else {
+                    self.activeSystemVoiceUtteranceID = nil
+                    self.isSystemVoiceSpeaking = false
+                    self.systemVoiceOnPlaybackStarted = nil
+                    continuation.resume()
+                    return
+                }
+                self.activeSystemVoiceUtteranceID = utteranceID
+                self.systemVoiceContinuation = continuation
+                synthesizer.speak(utterance)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.systemVoiceSpeechGeneration == generation else { return }
+                self.stopSystemVoiceSpeech()
+            }
+        }
+
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+    }
+
+    func speakTextWithActiveTTS(
+        _ text: String,
+        onPlaybackStarted: (() -> Void)? = nil
+    ) async throws {
+        if shouldUseSystemVoiceTTSForCustomEndpoint {
+            try await speakWithSystemVoice(text, onPlaybackStarted: onPlaybackStarted)
+        } else {
+            try await voiceTTSClient.speakText(text, onPlaybackStarted: onPlaybackStarted)
+        }
+    }
     private var pendingAgentVoiceFollowUpSessionID: UUID?
     private var pendingAgentVoiceFollowUpCreatedAt: Date?
     private var pendingAgentVoiceFollowUpSource: String?
@@ -1506,6 +1852,7 @@ final class CompanionManager: ObservableObject {
     private var shiftDoubleTapCancellable: AnyCancellable?
     private var escapeKeyCancellable: AnyCancellable?
     private var voiceStateCancellable: AnyCancellable?
+    private var dictationErrorCancellable: AnyCancellable?
     private var audioPowerCancellable: AnyCancellable?
     private var externalControlBridgeServer: OpenClickyExternalControlBridgeServer?
     private var externalProxyClearTask: Task<Void, Never>?
@@ -1692,6 +2039,7 @@ final class CompanionManager: ObservableObject {
     @Published var selectedComputerUseModel: String = OpenClickyModelCatalog.computerUseModel(
         withID: UserDefaults.standard.string(forKey: "selectedComputerUseModel") ?? OpenClickyModelCatalog.defaultComputerUseModelID
     ).id
+    @Published var customProviderModelID: String = ClickyCodexBackend.configuredCustomProviderModelID()
     @Published var selectedComputerUseBackendID: String = OpenClickyComputerUseBackendID.resolving(
         UserDefaults.standard.string(forKey: AppBundleConfiguration.userComputerUseBackendDefaultsKey)
     ).rawValue
@@ -1800,11 +2148,23 @@ final class CompanionManager: ObservableObject {
         if OpenClickyModelCatalog.isSpeechModelID(resolvedModel) {
             selectedSpeechModel = resolvedModel
             UserDefaults.standard.set(resolvedModel, forKey: "openClickySpeechModel")
+            if shouldUseLocalMLXAudioTTS {
+                let analysisModel = OpenClickyModelCatalog.voiceAnalysisModel(withID: resolvedModel)
+                applyVoiceResponseModelSettings(analysisModel)
+                return
+            }
             if selectedVoiceResponseModel.provider == .openAI {
                 openAIRealtimeSpeechClient.model = resolvedModel
                 setTTSProvider(.openAIRealtime)
-                openAIRealtimeSpeechClient.warmUpConnection()
-                warmRealtimeVoiceInputIfNeeded(reason: "voice_model_selected")
+                if shouldBypassOpenAIRealtimeForCustomEndpoint {
+                    let analysisModel = OpenClickyModelCatalog.voiceAnalysisModel(withID: resolvedModel)
+                    openAIAPI.model = OpenAIEndpointResolver.resolve(modelID: analysisModel.id).modelID
+                    openAIAPI.maxOutputTokens = analysisModel.maxOutputTokens
+                    openAIAPI.warmUpTLSConnection()
+                } else {
+                    openAIRealtimeSpeechClient.warmUpConnection()
+                    warmRealtimeVoiceInputIfNeeded(reason: "voice_model_selected")
+                }
             } else if selectedVoiceResponseModel.provider == .deepgram {
                 deepgramVoiceAgentClient.updateConfiguration(
                     apiKey: AppBundleConfiguration.deepgramAPIKey(),
@@ -1817,7 +2177,7 @@ final class CompanionManager: ObservableObject {
         }
 
         if selectedTTSProvider == .openAIRealtime {
-            setTTSProvider(.cartesia)
+            setTTSProvider(.localMLXAudio)
         }
 
         applyVoiceResponseModelSettings(selectedVoiceResponseModel)
@@ -1863,6 +2223,63 @@ final class CompanionManager: ObservableObject {
         OpenClickyComputerUseBackendID.resolving(selectedComputerUseBackendID)
     }
 
+    func setCustomProviderModelID(_ value: String) {
+        ClickyCodexBackend.setCustomProviderModelID(value)
+        customProviderModelID = ClickyCodexBackend.configuredCustomProviderModelID()
+        let workerBaseURL = ClickyCodexBackend.configuredWorkerBaseURL()
+        let analysisModel = OpenClickyModelCatalog.voiceAnalysisModel(withID: selectedModel)
+        openAIAPI.model = OpenAIEndpointResolver.resolve(modelID: analysisModel.id, workerBaseURL: workerBaseURL).modelID
+        codexVoiceSession.model = ClickyCodexBackend.resolvedModelID(
+            for: OpenClickyModelCatalog.codexVoiceSessionModel(withID: selectedModel).id,
+            workerBaseURL: workerBaseURL
+        )
+        codexHomeManager.model = ClickyCodexBackend.resolvedModelID(
+            for: codexAgentSession.model,
+            workerBaseURL: workerBaseURL
+        )
+        codexAgentSessions.forEach { $0.refreshCustomProviderModel() }
+    }
+
+    func refreshCustomProviderConfiguration(workerBaseURL: URL = ClickyCodexBackend.configuredWorkerBaseURL()) {
+        objectWillChange.send()
+        customProviderModelID = ClickyCodexBackend.configuredCustomProviderModelID()
+        codexHomeManager.workerBaseURL = workerBaseURL
+        codexHomeManager.model = ClickyCodexBackend.resolvedModelID(
+            for: codexAgentSession.model,
+            workerBaseURL: workerBaseURL
+        )
+        codexAgentSessions.forEach { $0.setWorkerBaseURL(workerBaseURL) }
+        let analysisModel = OpenClickyModelCatalog.voiceAnalysisModel(withID: selectedModel)
+        openAIAPI.model = OpenAIEndpointResolver.resolve(modelID: analysisModel.id, workerBaseURL: workerBaseURL).modelID
+        openAIAPI.warmUpTLSConnection()
+        codexVoiceSession.model = ClickyCodexBackend.resolvedModelID(
+            for: OpenClickyModelCatalog.codexVoiceSessionModel(withID: selectedModel).id,
+            workerBaseURL: workerBaseURL
+        )
+        codexVoiceSession.refreshProviderConfiguration(workerBaseURL: workerBaseURL)
+        if OpenAIEndpointResolver.usesCustomBaseURL(workerBaseURL: workerBaseURL) {
+            _openAIRealtimeSpeechClient?.cancelBidirectionalVoiceTurn()
+            _openAIRealtimeSpeechClient?.stopPlayback()
+            setTTSProvider(.localMLXAudio)
+        }
+        buddyDictationManager.refreshTranscriptionProvider()
+    }
+
+    func resolvedVoiceResponseModelID(for catalogModelID: String) -> String {
+        let modelOption = OpenClickyModelCatalog.voiceResponseModel(withID: catalogModelID)
+        switch modelOption.provider {
+        case .codex:
+            return OpenAIEndpointResolver.resolve(modelID: modelOption.id).modelID
+        case .openAI where !OpenClickyModelCatalog.isSpeechModelID(modelOption.id):
+            return OpenAIEndpointResolver.resolve(modelID: modelOption.id).modelID
+        case .openAI where shouldBypassOpenAIRealtimeForLocalAudio:
+            let analysisModel = OpenClickyModelCatalog.voiceAnalysisModel(withID: modelOption.id)
+            return OpenAIEndpointResolver.resolve(modelID: analysisModel.id).modelID
+        case .apple, .anthropic, .openAI, .deepgram:
+            return modelOption.id
+        }
+    }
+
     func applyVoiceResponseModelSettings(_ modelOption: OpenClickyModelOption) {
         switch modelOption.provider {
         case .apple:
@@ -1874,11 +2291,15 @@ final class CompanionManager: ObservableObject {
             claudeAgentSDKAPI?.maxOutputTokens = modelOption.maxOutputTokens
         case .openAI:
             let analysisModel = OpenClickyModelCatalog.voiceAnalysisModel(withID: modelOption.id)
-            openAIAPI.model = analysisModel.id
+            openAIAPI.model = OpenAIEndpointResolver.resolve(modelID: analysisModel.id).modelID
             openAIAPI.maxOutputTokens = analysisModel.maxOutputTokens
-            codexVoiceSession.model = OpenClickyModelCatalog.codexVoiceSessionModel(withID: analysisModel.id).id
+            codexVoiceSession.model = ClickyCodexBackend.resolvedModelID(
+                for: OpenClickyModelCatalog.codexVoiceSessionModel(withID: analysisModel.id).id
+            )
         case .codex:
-            codexVoiceSession.model = OpenClickyModelCatalog.codexVoiceSessionModel(withID: modelOption.id).id
+            codexVoiceSession.model = ClickyCodexBackend.resolvedModelID(
+                for: OpenClickyModelCatalog.codexVoiceSessionModel(withID: modelOption.id).id
+            )
         case .deepgram:
             deepgramVoiceAgentClient.updateConfiguration(
                 apiKey: AppBundleConfiguration.deepgramAPIKey(),
@@ -2047,6 +2468,18 @@ final class CompanionManager: ObservableObject {
         logViewerWindowManager.show()
     }
 
+    /// Closes or hides visible OpenClicky windows, panels, and overlays without
+    /// terminating the app, hotkeys, or the running local mlx-audio server.
+    func closeAndHideVisibleWindows() {
+        settingsWindowManager.close()
+        notchCaptureWindowManager.hide()
+        overlayWindowManager.hideOverlay()
+        responseOverlayManager.hideOverlay()
+        agentDockWindowManager.hide()
+        codexHUDWindowManager.hide()
+        visualIntelligenceWindowManager.hide()
+    }
+
     func openOpenClickyDocument(_ url: URL) {
         let standardizedURL = url.standardizedFileURL
         if Self.isMarkdownDocument(standardizedURL) {
@@ -2175,14 +2608,17 @@ final class CompanionManager: ObservableObject {
 
     func setVoiceTranscriptionProvider(_ providerID: String) {
         buddyDictationManager.setTranscriptionProvider(providerID)
+        DispatchQueue.main.async { [weak self] in
+            self?.syncLocalMLXAudioServerLifecycle()
+        }
     }
 
     func setCodexAgentAPIKey(_ apiKey: String) {
         persistOptionalSecret(apiKey, defaultsKey: AppBundleConfiguration.userCodexAgentAPIKeyDefaultsKey)
         openAIAPI.setAPIKey(AppBundleConfiguration.openAIAPIKey())
-        openAIRealtimeSpeechClient.updateConfiguration(
+        _openAIRealtimeSpeechClient?.updateConfiguration(
             apiKey: AppBundleConfiguration.openAIAPIKey(),
-            voiceID: openAIRealtimeSpeechClient.voiceID
+            voiceID: AppBundleConfiguration.openAIRealtimeVoiceID()
         )
         codexAgentSessions.forEach { $0.stop(reason: "api_key_reconfigured") }
     }
@@ -2267,6 +2703,7 @@ final class CompanionManager: ObservableObject {
             )
         }
         bindVoiceStateObservation()
+        bindDictationErrorObservation()
         bindAudioPowerLevel()
         bindShortcutTransitions()
         if voiceActivationMode == .alwaysWakeWord {
@@ -2300,15 +2737,29 @@ final class CompanionManager: ObservableObject {
             }
         case .openAI where OpenClickyModelCatalog.isSpeechModelID(selectedVoiceResponseModel.id):
             selectedSpeechModel = selectedVoiceResponseModel.id
+            UserDefaults.standard.set(selectedVoiceResponseModel.id, forKey: "openClickySpeechModel")
+            if shouldUseLocalMLXAudioTTS {
+                // Local mlx-audio handles TTS/STT; never warm up OpenAI Realtime or AVAudioEngine at startup.
+                break
+            }
             openAIRealtimeSpeechClient.model = selectedVoiceResponseModel.id
             selectedTTSProvider = .openAIRealtime
             UserDefaults.standard.set(OpenClickyTTSProvider.openAIRealtime.rawValue, forKey: AppBundleConfiguration.userTTSProviderDefaultsKey)
-            UserDefaults.standard.set(selectedVoiceResponseModel.id, forKey: "openClickySpeechModel")
-            openAIRealtimeSpeechClient.warmUpConnection()
-            warmRealtimeVoiceInputIfNeeded(reason: "startup")
+            if shouldBypassOpenAIRealtimeForCustomEndpoint {
+                let analysisModel = OpenClickyModelCatalog.voiceAnalysisModel(withID: selectedVoiceResponseModel.id)
+                openAIAPI.model = OpenAIEndpointResolver.resolve(modelID: analysisModel.id).modelID
+                openAIAPI.maxOutputTokens = analysisModel.maxOutputTokens
+                openAIAPI.warmUpTLSConnection()
+            } else {
+                openAIRealtimeSpeechClient.warmUpConnection()
+                warmRealtimeVoiceInputIfNeeded(reason: "startup")
+            }
         case .deepgram:
             selectedSpeechModel = selectedVoiceResponseModel.id
             UserDefaults.standard.set(selectedVoiceResponseModel.id, forKey: "openClickySpeechModel")
+            if shouldUseLocalMLXAudioTTS {
+                break
+            }
             deepgramVoiceAgentClient.updateConfiguration(
                 apiKey: AppBundleConfiguration.deepgramAPIKey(),
                 voiceID: AppBundleConfiguration.deepgramTTSVoice(),
@@ -2316,21 +2767,23 @@ final class CompanionManager: ObservableObject {
             )
             deepgramVoiceAgentClient.warmUpConnection()
         case .openAI, .codex:
-            codexVoiceSession.model = selectedVoiceResponseModel.id
+            codexVoiceSession.model = ClickyCodexBackend.resolvedModelID(
+                for: OpenClickyModelCatalog.codexVoiceSessionModel(withID: selectedVoiceResponseModel.id).id
+            )
             if selectedVoiceResponseModel.provider == .codex || AppBundleConfiguration.openAIAPIKey() == nil {
                 codexVoiceSession.warmUp(systemPrompt: currentVoiceResponseSystemPrompt())
             }
         }
-        // Force-init the active TTS provider and prime its TLS
-        // handshake. The first sentence's TTS request would otherwise
-        // pay the cold-connect tax synchronously inside the streaming
-        // pipeline. We warm the active provider only — switching
-        // providers in Settings re-warms.
-        voiceTTSClient.warmUpConnection()
-        // Generate (or load from disk) the pre-baked filler phrases
-        // for the active provider's voice. Switching providers
-        // re-prepares the cache.
-        FillerPhraseLibrary.shared.prepare(client: voiceTTSClient)
+        // Force-init the active cloud TTS provider only when NOT on local mlx-audio.
+        // When local mlx-audio is selected, auto-start the local server (which keeps
+        // models unloaded until the first STT/TTS request).
+        if isLocalMLXAudioProviderSelected {
+            localMLXAudioServerController.ensureStarted()
+        }
+        if !shouldUseLocalMLXAudioTTS && !shouldUseSystemVoiceTTSForCustomEndpoint {
+            voiceTTSClient.warmUpConnection()
+            FillerPhraseLibrary.shared.prepare(client: voiceTTSClient)
+        }
 
         // If the user already completed onboarding AND all permissions are
         // still granted, show the cursor overlay immediately. If permissions
@@ -3251,11 +3704,12 @@ final class CompanionManager: ObservableObject {
     private func speakExternalProxyText(_ text: String, interrupt: Bool) -> OpenClickyExternalControlResponse {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .error(400, "Missing text") }
-        if voiceTTSClient.isPlaying {
+        if isAnyTTSPlaying {
             guard interrupt else {
                 return .error(409, "OpenClicky voice is already playing; retry or pass interrupt=true")
             }
             voiceTTSClient.stopPlayback()
+            stopSystemVoiceSpeech()
         }
 
         Task { @MainActor [weak self] in
@@ -3266,7 +3720,7 @@ final class CompanionManager: ObservableObject {
                 fields: ["textLength": trimmed.count]
             )
             do {
-                try await self?.voiceTTSClient.speakText(trimmed)
+                try await self?.speakTextWithActiveTTS(trimmed)
             } catch {
                 OpenClickyMessageLogStore.shared.append(
                     lane: "voice",
@@ -3295,8 +3749,9 @@ final class CompanionManager: ObservableObject {
         realtimeBidirectionalVoiceTask?.cancel()
         realtimeBidirectionalVoiceTask = nil
         realtimeBidirectionalVoiceTurnGeneration &+= 1
-        openAIRealtimeSpeechClient.cancelBidirectionalVoiceTurn()
+        _openAIRealtimeSpeechClient?.cancelBidirectionalVoiceTurn()
         voiceTTSClient.cancelBidirectionalVoiceTurn()
+        stopSystemVoiceSpeech()
         claudeAgentSDKAPI?.stop()
         codexVoiceSession.stop()
         codexAgentSessions.forEach { $0.stop(reason: "companion_stop") }
@@ -3304,6 +3759,7 @@ final class CompanionManager: ObservableObject {
         // stop() killed the external bridge, voice, and timers but never the
         // spawned BCU helper, orphaning it across app restarts.
         backgroundComputerUseController.stopRuntime()
+        localMLXAudioServerController.stopForAppTermination(reason: "application_will_terminate")
         externalControlBridgeServer?.stop()
         externalControlBridgeServer = nil
         externalProxyClearTask?.cancel()
@@ -3336,6 +3792,7 @@ final class CompanionManager: ObservableObject {
         escapeKeyCancellable?.cancel()
         stopTutorIdleObservation()
         voiceStateCancellable?.cancel()
+        dictationErrorCancellable?.cancel()
         audioPowerCancellable?.cancel()
         accessibilityCheckTimer?.invalidate()
         accessibilityCheckTimer = nil
@@ -3346,6 +3803,7 @@ final class CompanionManager: ObservableObject {
         let previouslyHadScreenRecording = hasScreenRecordingPermission
         let previouslyHadMicrophone = hasMicrophonePermission
         let previouslyHadCamera = hasCameraPermission
+        let previouslyHadScreenContent = hasScreenContentPermission
         let previouslyHadFullDiskAccess = hasFullDiskAccessPermission
         let previouslyHadSystemEventsAutomation = hasSystemEventsAutomationPermission
         let previouslyHadAll = allPermissionsGranted
@@ -3370,8 +3828,17 @@ final class CompanionManager: ObservableObject {
         // Screen content permission is persisted after the ScreenCaptureKit
         // picker approves it, but it is only useful when real Screen Recording
         // permission is also present.
+        // The stored flag only avoids asking macOS again. A grant made in System
+        // Settings never touches it, so the probe below is the source of truth.
         let persistedScreenContentPermission = UserDefaults.standard.bool(forKey: "hasScreenContentPermission")
-        hasScreenContentPermission = hasScreenRecordingPermission && persistedScreenContentPermission
+        if hasScreenRecordingPermission != previouslyHadScreenRecording {
+            didProbeScreenContentThisLaunch = false
+        }
+        hasScreenContentPermission = hasScreenRecordingPermission
+            && (persistedScreenContentPermission || hasScreenContentPermission)
+        if hasScreenRecordingPermission && !persistedScreenContentPermission {
+            probeScreenContentPermissionIfNeeded()
+        }
         hasFullDiskAccessPermission = OpenClickyMacPrivacyPermissionProbe.hasLikelyFullDiskAccess()
         hasSystemEventsAutomationPermission = OpenClickyMacPrivacyPermissionProbe.hasSystemEventsAutomationPermission(prompt: false)
 
@@ -3380,6 +3847,7 @@ final class CompanionManager: ObservableObject {
             || previouslyHadScreenRecording != hasScreenRecordingPermission
             || previouslyHadMicrophone != hasMicrophonePermission
             || previouslyHadCamera != hasCameraPermission
+            || previouslyHadScreenContent != hasScreenContentPermission
             || previouslyHadFullDiskAccess != hasFullDiskAccessPermission
             || previouslyHadSystemEventsAutomation != hasSystemEventsAutomationPermission {
             print("Permissions — accessibility: \(hasAccessibilityPermission), screen: \(hasScreenRecordingPermission), mic: \(hasMicrophonePermission), camera: \(hasCameraPermission), screenContent: \(hasScreenContentPermission), fullDiskAccess: \(hasFullDiskAccessPermission), systemEventsAutomation: \(hasSystemEventsAutomationPermission)")
@@ -3421,6 +3889,33 @@ final class CompanionManager: ObservableObject {
     /// screenshot capture. Once the user approves, we persist the grant
     /// so they're never asked again during onboarding.
     @Published private(set) var isRequestingScreenContent = false
+    @Published private(set) var isProbingScreenContent = false
+    private var didProbeScreenContentThisLaunch = false
+
+    /// Screen Content is a ScreenCaptureKit capability, not a stored choice, so the
+    /// only truthful answer comes from a real call. macOS couples it to Screen
+    /// Recording, therefore the probe only runs once that permission is granted.
+    func probeScreenContentPermissionIfNeeded() {
+        guard hasScreenRecordingPermission else { return }
+        guard !isProbingScreenContent, !didProbeScreenContentThisLaunch else { return }
+        didProbeScreenContentThisLaunch = true
+        isProbingScreenContent = true
+        Task {
+            var granted = false
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                granted = !content.displays.isEmpty
+            } catch {
+                granted = false
+            }
+            await MainActor.run {
+                isProbingScreenContent = false
+                hasScreenContentPermission = granted
+                UserDefaults.standard.set(granted, forKey: "hasScreenContentPermission")
+                print("Screen content probe — granted: \(granted)")
+            }
+        }
+    }
 
     func requestScreenContentPermission() {
         guard !isRequestingScreenContent else { return }
@@ -3555,6 +4050,45 @@ final class CompanionManager: ObservableObject {
             .sink { [weak self] powerLevel in
                 self?.currentAudioPowerLevel = powerLevel
             }
+    }
+
+    private func bindDictationErrorObservation() {
+        dictationErrorCancellable = buddyDictationManager.$lastErrorMessage
+            .removeDuplicates()
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] message in
+                guard let self else { return }
+                self.latestVoiceResponseCard = ClickyResponseCard(
+                    source: .voice,
+                    rawText: message,
+                    contextTitle: "Voice input"
+                )
+                self.updateVoiceResponseCaption(message, force: true)
+                self.notchCaptureWindowManager.showInputStatusMessage(self.notchVoiceErrorText(for: message))
+                OpenClickyMessageLogStore.shared.append(
+                    lane: "voice",
+                    direction: "error",
+                    event: "voice.dictation.error_surfaced",
+                    fields: [
+                        "message": message,
+                        "provider": self.buddyDictationManager.transcriptionProviderDisplayName,
+                        "usesCustomBaseURL": self.shouldBypassOpenAIRealtimeForCustomEndpoint
+                    ]
+                )
+            }
+    }
+
+    private func notchVoiceErrorText(for message: String) -> String {
+        switch buddyDictationManager.currentPermissionProblem {
+        case .some(.microphoneAccessDenied):
+            return "Microphone permission missing – open Setup"
+        case .some(.speechRecognitionDenied):
+            return "Speech recognition permission missing – open Setup"
+        case .none:
+            return message
+        }
     }
 
     private func bindVoiceStateObservation() {
@@ -4225,12 +4759,13 @@ final class CompanionManager: ObservableObject {
         let selectedVoiceResponseModel = OpenClickyModelCatalog.voiceResponseModel(withID: selectedModel)
         let executionModel = effectiveModelID.map { OpenClickyModelCatalog.voiceResponseModel(withID: $0) }
             ?? selectedVoiceResponseModel
+        let resolvedExecutionModelID = resolvedVoiceResponseModelID(for: executionModel.id)
         var fields: [String: Any] = [
             "executor": "voice_response",
-            "model": executionModel.id,
+            "model": resolvedExecutionModelID,
             "modelProvider": executionModel.provider.rawValue,
             "maxOutputTokens": executionModel.maxOutputTokens,
-            "playbackEngine": selectedTTSProvider.rawValue,
+            "playbackEngine": shouldUseSystemVoiceTTSForCustomEndpoint ? "system_voice" : selectedTTSProvider.rawValue,
             "playbackController": activeTTSControllerName,
             "speechModel": selectedSpeechModel,
             "speechVoice": activeRealtimeSpeechVoiceID
@@ -4238,7 +4773,7 @@ final class CompanionManager: ObservableObject {
 
         if executionModel.id != selectedVoiceResponseModel.id {
             fields["selectedVoiceResponseModel"] = selectedVoiceResponseModel.id
-            fields["visualAnalysisModel"] = executionModel.id
+            fields["visualAnalysisModel"] = resolvedExecutionModelID
             fields["realtimeVisualPathOverride"] = OpenClickyModelCatalog.isSpeechModelID(selectedVoiceResponseModel.id)
         }
 
@@ -4269,7 +4804,12 @@ final class CompanionManager: ObservableObject {
                 fields["streamingMethod"] = "claude_agent_sdk_query"
             }
         case .openAI:
-            if OpenClickyModelCatalog.isSpeechModelID(executionModel.id) {
+            let openAIEndpoint = OpenAIEndpointResolver.resolve(
+                modelID: OpenClickyModelCatalog.isSpeechModelID(executionModel.id)
+                    ? OpenClickyModelCatalog.voiceAnalysisModel(withID: executionModel.id).id
+                    : executionModel.id
+            )
+            if OpenClickyModelCatalog.isSpeechModelID(executionModel.id) && !shouldBypassOpenAIRealtimeForLocalAudio {
                 fields["executionMethod"] = "OpenAIRealtimeSpeechClient.beginBidirectionalVoiceTurn"
                 fields["authMode"] = "openai_api_key_primary"
                 fields["transport"] = "realtime_websocket"
@@ -4283,12 +4823,15 @@ final class CompanionManager: ObservableObject {
                 fields["authMode"] = "openai_api_key_primary"
                 fields["transport"] = "responses_api_sse"
                 fields["streamingMethod"] = "URLSession.bytes"
+                fields["url"] = openAIEndpoint.responsesURL.absoluteString
+                fields["model"] = openAIEndpoint.modelID
                 fields["codexFallbackAvailable"] = true
             } else {
                 fields["executionMethod"] = "CodexVoiceSession.analyzeImageStreaming"
                 fields["authMode"] = "local_codex_chatgpt_primary"
                 fields["transport"] = "codex_app_server_stdio"
                 fields["streamingMethod"] = "codex_app_server_agentMessage_delta"
+                fields["url"] = openAIEndpoint.responsesURL.absoluteString
                 fields["apiKeyFallback"] = false
             }
         case .deepgram:
@@ -4313,9 +4856,9 @@ final class CompanionManager: ObservableObject {
     }
 
     private func handleEscapeKeyPressed() {
-        let isVoiceActive = voiceTTSClient.isPlaying
-            || openAIRealtimeSpeechClient.isPlaying
-            || deepgramVoiceAgentClient.isPlaying
+        let isVoiceActive = isAnyTTSPlaying
+            || isOpenAIRealtimeSpeechPlaying
+            || isDeepgramVoiceAgentPlaying
             || voiceState == .responding
             || voiceState == .processing
             || currentResponseTask != nil
@@ -4330,8 +4873,8 @@ final class CompanionManager: ObservableObject {
             fields: [
                 "voiceState": voiceState.rawValue,
                 "ttsPlaying": voiceTTSClient.isPlaying,
-                "openAIRealtimePlaying": openAIRealtimeSpeechClient.isPlaying,
-                "deepgramVoiceAgentPlaying": deepgramVoiceAgentClient.isPlaying
+                "openAIRealtimePlaying": isOpenAIRealtimeSpeechPlaying,
+                "deepgramVoiceAgentPlaying": isDeepgramVoiceAgentPlaying
             ]
         )
         cancelCircleSelectSession(clearPending: true)
@@ -4346,9 +4889,21 @@ final class CompanionManager: ObservableObject {
                 toggleWakeWordListeningFromShortcut()
                 return
             }
-            guard !buddyDictationManager.isDictationInProgress else { return }
+            guard !buddyDictationManager.isDictationInProgress else {
+                print("[OpenClicky][Voice] start (source: keyboardShortcut, provider: \(buddyDictationManager.transcriptionProviderDisplayName), result: blocked:dictation_busy)")
+                reportInputBlocked(reason: .dictationBusy)
+                return
+            }
             // Don't register push-to-talk while the onboarding video is playing
-            guard !showOnboardingVideo else { return }
+            guard !showOnboardingVideo else {
+                print("[OpenClicky][Voice] start (source: keyboardShortcut, provider: \(buddyDictationManager.transcriptionProviderDisplayName), result: blocked:onboarding_video)")
+                return
+            }
+            // A dictation session needs a live app; restore it after ⌘Q hid it.
+            // Not activating otherwise keeps the user's frontmost app as context.
+            if NSApp.isHidden {
+                OpenClickyInputActivation.restore()
+            }
 
             // Cancel any pending transient hide so the overlay stays visible
             transientHideTask?.cancel()
@@ -4630,22 +5185,40 @@ final class CompanionManager: ObservableObject {
     }
 
     var shouldUseBidirectionalRealtimeVoiceInput: Bool {
-        OpenClickyModelCatalog.isSpeechModelID(selectedModel)
+        if shouldUseLocalMLXAudioTTS {
+            return false
+        }
+        let model = OpenClickyModelCatalog.voiceResponseModel(withID: selectedModel)
+        guard OpenClickyModelCatalog.isSpeechModelID(model.id) else { return false }
+        if model.provider == .openAI && shouldBypassOpenAIRealtimeForCustomEndpoint {
+            return false
+        }
+        return true
     }
 
     private var activeRealtimeSpeechVoiceID: String {
+        if shouldUseLocalMLXAudioTTS {
+            return AppBundleConfiguration.localAudioTTSVoice() ?? ""
+        }
         let model = OpenClickyModelCatalog.voiceResponseModel(withID: selectedModel)
-        return model.provider == .deepgram ? deepgramVoiceAgentClient.voiceID : openAIRealtimeSpeechClient.voiceID
+        return model.provider == .deepgram
+            ? (_deepgramVoiceAgentClient?.voiceID ?? AppBundleConfiguration.deepgramTTSVoice())
+            : (_openAIRealtimeSpeechClient?.voiceID ?? AppBundleConfiguration.openAIRealtimeVoiceID())
     }
 
     private var activeRealtimeInputPath: String {
+        if shouldUseLocalMLXAudioTTS {
+            return "local_mlx_audio_stt"
+        }
         let model = OpenClickyModelCatalog.voiceResponseModel(withID: selectedModel)
         return model.provider == .deepgram ? "deepgram_voice_agent_pcm_stream" : "realtime_input_audio_buffer"
     }
 
     private var activeRealtimeThinkModel: String {
         let model = OpenClickyModelCatalog.voiceResponseModel(withID: selectedModel)
-        return model.provider == .deepgram ? deepgramVoiceAgentClient.thinkModel : openAIRealtimeSpeechClient.model
+        return model.provider == .deepgram
+            ? (_deepgramVoiceAgentClient?.thinkModel ?? AppBundleConfiguration.deepgramVoiceAgentThinkModel())
+            : (_openAIRealtimeSpeechClient?.model ?? selectedSpeechModel)
     }
 
     private func toggleWakeWordListeningFromShortcut() {
@@ -4660,15 +5233,18 @@ final class CompanionManager: ObservableObject {
     }
 
     private func startWakeWordListeningIfNeeded(reason: String) {
+        // Wake-word listening depends on Apple's SFSpeechRecognizer; keep it disabled
+        // when local mlx-audio is the active audio provider so Apple Speech never prompts or loads.
+        guard !shouldUseLocalMLXAudioTTS else { return }
         guard voiceActivationMode.usesWakeWord,
               isActivationShortcutEnabled,
               !isWakeWordPausedByShortcut,
               voiceState == .idle,
               !buddyDictationManager.isDictationInProgress,
               !isRealtimeBidirectionalVoiceCaptureActive,
-              !voiceTTSClient.isPlaying,
-              !openAIRealtimeSpeechClient.isPlaying,
-              !deepgramVoiceAgentClient.isPlaying,
+              !isAnyTTSPlaying,
+              !isOpenAIRealtimeSpeechPlaying,
+              !isDeepgramVoiceAgentPlaying,
               !wakeWordManager.isListening,
               !wakeWordManager.isStarting else {
             return
@@ -4774,11 +5350,15 @@ final class CompanionManager: ObservableObject {
     }
 
     func startBidirectionalRealtimeVoiceCapture(source: String) {
+        guard shouldUseBidirectionalRealtimeVoiceInput else {
+            wakeWordAudioDucker.restore(reason: "realtime_bypassed_for_custom_endpoint")
+            return
+        }
         guard !isRealtimeBidirectionalVoiceCaptureActive else {
             wakeWordAudioDucker.restore(reason: "realtime_start_already_active")
             return
         }
-        let audioPlaybackActive = voiceTTSClient.isPlaying || openAIRealtimeSpeechClient.isPlaying || deepgramVoiceAgentClient.isPlaying
+        let audioPlaybackActive = isAnyTTSPlaying || isOpenAIRealtimeSpeechPlaying || isDeepgramVoiceAgentPlaying
         if voiceState == .responding, !audioPlaybackActive {
             OpenClickyMessageLogStore.shared.append(
                 lane: "voice",
@@ -4810,8 +5390,8 @@ final class CompanionManager: ObservableObject {
                     "inputPath": activeRealtimeInputPath,
                     "voiceState": priorVoiceState.rawValue,
                     "ttsPlaying": voiceTTSClient.isPlaying,
-                    "openAIRealtimePlaying": openAIRealtimeSpeechClient.isPlaying,
-                    "deepgramVoiceAgentPlaying": deepgramVoiceAgentClient.isPlaying,
+                    "openAIRealtimePlaying": isOpenAIRealtimeSpeechPlaying,
+                    "deepgramVoiceAgentPlaying": isDeepgramVoiceAgentPlaying,
                     "reason": isPlayingResponse ? "previous_voice_turn_still_speaking" : "previous_voice_turn_still_processing"
                 ]
             )
@@ -4996,7 +5576,7 @@ final class CompanionManager: ObservableObject {
                             "speechModel": self.selectedModel,
                             "computerUseBackend": self.selectedComputerUseBackend.rawValue,
                             "computerUseModel": self.selectedComputerUseModel,
-                            "backgroundAgentModel": self.codexAgentSession.model
+                            "backgroundAgentModel": self.codexAgentSession.resolvedModel
                         ]
                     )
                     // Honor the realtime model's own IT-vs-agent decision. The
@@ -5121,7 +5701,7 @@ final class CompanionManager: ObservableObject {
                           !Task.isCancelled else {
                         let canRecoverStaleProcessingState = self.voiceState == .processing
                             && !self.isRealtimeBidirectionalVoiceCaptureActive
-                            && !self.voiceTTSClient.isPlaying
+                            && !self.isAnyTTSPlaying
                             && !self.openAIRealtimeSpeechClient.isPlaying
                             && !self.deepgramVoiceAgentClient.isPlaying
                         if canRecoverStaleProcessingState {
@@ -5273,9 +5853,9 @@ final class CompanionManager: ObservableObject {
     private func recoverFromStuckProcessingStateIfNeeded() {
         guard voiceState == .processing,
               !isRealtimeBidirectionalVoiceCaptureActive,
-              !voiceTTSClient.isPlaying,
-              !openAIRealtimeSpeechClient.isPlaying,
-              !deepgramVoiceAgentClient.isPlaying else { return }
+              !isAnyTTSPlaying,
+              !isOpenAIRealtimeSpeechPlaying,
+              !isDeepgramVoiceAgentPlaying else { return }
         voiceState = .idle
         currentAudioPowerLevel = 0
         clearVoiceResponseCaption()
@@ -5357,7 +5937,7 @@ final class CompanionManager: ObservableObject {
                 "voiceInferenceModel": selectedModel,
                 "computerUseBackend": selectedComputerUseBackend.rawValue,
                 "computerUseModel": selectedComputerUseModel,
-                "backgroundAgentModel": codexAgentSession.model,
+                "backgroundAgentModel": codexAgentSession.resolvedModel,
                 "requestID": requestTiming.requestID
             ]
         )
@@ -5411,8 +5991,8 @@ final class CompanionManager: ObservableObject {
         captureStartedAt: Date? = nil,
         startedAsInterrupt: Bool = false
     ) {
-        openAIRealtimeSpeechClient.cancelBidirectionalVoiceTurn()
-        deepgramVoiceAgentClient.cancelBidirectionalVoiceTurn()
+        _openAIRealtimeSpeechClient?.cancelBidirectionalVoiceTurn()
+        _deepgramVoiceAgentClient?.cancelBidirectionalVoiceTurn()
         let shouldFailSilently = Self.shouldSilenceQuickRealtimeShortcutFailure(
             error,
             source: source,
@@ -7733,6 +8313,16 @@ final class CompanionManager: ObservableObject {
             selectedVoiceModelID: selectedModel,
             selectedComputerUseModelID: selectedComputerUseModel
         )
+        let resolvedPointingModel: String = {
+            switch pointingResolver {
+            case .openAIRealtime:
+                return selectedModel
+            case .codexCLI, .openAIResponses:
+                return ClickyCodexBackend.resolvedModelID(for: selectedComputerUseModel)
+            case .anthropicAPI, .unsupported:
+                return selectedComputerUseModel
+            }
+        }()
         let executionStartedAt = markRequestExecutionStarted(
             route: "native_cua.click",
             timing: timing,
@@ -7743,7 +8333,7 @@ final class CompanionManager: ObservableObject {
                 "targetPhrase": request.targetPhrase ?? "",
                 "prefersLastPointedElement": request.prefersLastPointedElement,
                 "pointingResolver": pointingResolver.rawValue,
-                "pointingModel": pointingResolver == .openAIRealtime ? selectedModel : selectedComputerUseModel
+                "pointingModel": resolvedPointingModel
             ]
         )
 
@@ -8635,14 +9225,13 @@ final class CompanionManager: ObservableObject {
     }
 
     func showQuickTextInputFromMenuBar() {
-        showNotchTextInput { [weak self] submittedText in
+        showNotchTextInput(focusSource: "menu") { [weak self] submittedText in
             self?.submitNewAgentTaskFromUI(submittedText, source: "menu_bar_quick_task_prompt")
         }
     }
 
     private func showMainOpenClickyPanelFromShortcut() {
-        guard allPermissionsGranted else { return }
-        guard !buddyDictationManager.isKeyboardShortcutSessionActiveOrFinalizing else { return }
+        guard !isTypedInputBlocked() else { return }
 
         startPrewarmedScreenshotCaptureIfPossible()
         NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
@@ -8657,19 +9246,60 @@ final class CompanionManager: ObservableObject {
 
     private func showNotchTextInput(
         accentTheme: ClickyAccentTheme? = nil,
+        focusSource: String = "shortcut",
         submitText: ((String) -> Void)? = nil
     ) {
-        guard allPermissionsGranted else { return }
-        guard !buddyDictationManager.isKeyboardShortcutSessionActiveOrFinalizing else { return }
+        guard !isTypedInputBlocked() else { return }
 
         startPrewarmedScreenshotCaptureIfPossible()
         NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
         notchCaptureWindowManager.showTextInput(
             accentTheme: accentTheme,
+            focusSource: focusSource,
             submitText: submitText ?? { [weak self] submittedText in
                 self?.submitTextModePrompt(submittedText)
             }
         )
+    }
+
+    private enum InputBlockReason {
+        case missingPermissions([String])
+        case dictationBusy
+    }
+
+    /// Returns true after reporting why typed input cannot open, so the menu
+    /// item and shortcut never fail silently.
+    private func isTypedInputBlocked() -> Bool {
+        if !allPermissionsGranted {
+            reportInputBlocked(reason: .missingPermissions(missingBasePermissionNames))
+            return true
+        }
+        if buddyDictationManager.isKeyboardShortcutSessionActiveOrFinalizing {
+            reportInputBlocked(reason: .dictationBusy)
+            return true
+        }
+        return false
+    }
+
+    private var missingBasePermissionNames: [String] {
+        var names: [String] = []
+        if !hasAccessibilityPermission { names.append("Accessibility") }
+        if !hasScreenRecordingPermission { names.append("Screen Recording") }
+        if !hasMicrophonePermission { names.append("Microphone") }
+        if !hasScreenContentPermission { names.append("Screen Content") }
+        return names
+    }
+
+    private func reportInputBlocked(reason: InputBlockReason) {
+        switch reason {
+        case .missingPermissions(let names):
+            print("[OpenClicky][Input] blocked: missing permissions \(names.joined(separator: ", "))")
+            OpenClickyInputActivation.restore()
+            showSettingsWindow()
+        case .dictationBusy:
+            print("[OpenClicky][Input] blocked: dictation busy")
+            notchCaptureWindowManager.showInputStatusMessage("Voice session still finishing, try again")
+        }
     }
 
     func submitTextPrompt(_ submittedText: String) {
@@ -8813,7 +9443,7 @@ final class CompanionManager: ObservableObject {
                 "source": pendingSource,
                 "sessionID": sessionID.uuidString,
                 "title": session.title,
-                "model": session.model
+                "model": session.resolvedModel
             ]
         )
         speakShortSystemResponse("sent that to \(session.spokenAgentName).")
@@ -8957,7 +9587,7 @@ final class CompanionManager: ObservableObject {
                 "source": source,
                 "sessionID": session.id.uuidString,
                 "title": session.title,
-                "model": session.model
+                "model": session.resolvedModel
             ]
         )
         speakShortSystemResponse("sent that to \(session.spokenAgentName).")
@@ -9309,7 +9939,7 @@ final class CompanionManager: ObservableObject {
             fields: [
                 "partialTranscript": partialTranscript,
                 "fireOrdinal": speculativeFireCountThisUtterance,
-                "voiceModel": selectedModel
+                "voiceModel": resolvedVoiceResponseModelID(for: selectedModel)
             ]
         )
 
@@ -9503,7 +10133,9 @@ final class CompanionManager: ObservableObject {
             }
 
             do {
-                let streamingTTSSession = self.voiceTTSClient.beginStreamingResponse {
+                let useSystemVoiceTTS = self.shouldUseSystemVoiceTTSForCustomEndpoint
+                let useLocalMLXAudioTTS = self.shouldUseLocalMLXAudioTTS
+                let markAudioStarted: @MainActor () -> Void = {
                     guard !didMarkAudioStarted else { return }
                     didMarkAudioStarted = true
                     self.voiceState = .responding
@@ -9514,15 +10146,18 @@ final class CompanionManager: ObservableObject {
                         timing: timing,
                         extra: [
                             "executor": "tts",
-                            "executionMethod": "voiceTTSClient.beginStreamingResponse",
-                            "controller": "voiceTTSClient",
+                            "executionMethod": self.activeTTSExecutionMethodBeginStreaming,
+                            "controller": self.activeTTSControllerName,
                             "speculativeCommit": true
                         ]
                     )
                 }
+                let streamingTTSSession: StreamingTTSSession? = (useSystemVoiceTTS || useLocalMLXAudioTTS)
+                    ? nil
+                    : self.voiceTTSClient.beginStreamingResponse(onPlaybackStarted: markAudioStarted)
 
                 if let chosenFiller = fire.chosenFiller {
-                    streamingTTSSession.enqueuePrebakedSamples(chosenFiller.samples)
+                    streamingTTSSession?.enqueuePrebakedSamples(chosenFiller.samples)
                 }
 
                 // Push whatever tokens have already accumulated. The
@@ -9537,7 +10172,7 @@ final class CompanionManager: ObservableObject {
                           safeSpoken.count > emittedSpokenSoFar.count else { return }
                     let delta = String(safeSpoken.dropFirst(emittedSpokenSoFar.count))
                     emittedSpokenSoFar = safeSpoken
-                    streamingTTSSession.appendText(delta)
+                    streamingTTSSession?.appendText(delta)
                 }
 
                 // Drain the buffered continuation already collected
@@ -9554,12 +10189,12 @@ final class CompanionManager: ObservableObject {
                 do {
                     continuationText = try await fire.task.value
                 } catch is CancellationError {
-                    streamingTTSSession.cancel()
+                    streamingTTSSession?.cancel()
                     await completeRequest(status: "cancelled", extra: ["cancelledAt": "speculative_task"])
                     return
                 } catch {
                     print("⚠️ Speculative commit failed: \(error)")
-                    streamingTTSSession.cancel()
+                    streamingTTSSession?.cancel()
                     speakResponseFailureFallback(error)
                     await completeRequest(status: "failed", extra: ["error": error.localizedDescription])
                     return
@@ -9603,7 +10238,17 @@ final class CompanionManager: ObservableObject {
 
                 if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     do {
-                        try await streamingTTSSession.finish()
+                        if useLocalMLXAudioTTS {
+                            try await self.localMLXAudioTTSClient.speakText(
+                                spokenText,
+                                waitUntilFinished: true,
+                                onPlaybackStarted: markAudioStarted
+                            )
+                        } else if useSystemVoiceTTS {
+                            try await self.speakWithSystemVoice(spokenText, onPlaybackStarted: markAudioStarted)
+                        } else if let streamingTTSSession {
+                            try await streamingTTSSession.finish()
+                        }
                     } catch {
                         guard !Self.isExpectedCancellation(error) else {
                             await completeRequest(status: "cancelled", extra: ["cancelledAt": "tts"])
@@ -9613,7 +10258,7 @@ final class CompanionManager: ObservableObject {
                         speakResponseFailureFallback(error)
                     }
                 } else {
-                    streamingTTSSession.cancel()
+                    streamingTTSSession?.cancel()
                 }
 
                 await completeRequest(extra: ["speculativeCommit": true])
@@ -10580,7 +11225,7 @@ final class CompanionManager: ObservableObject {
         }
 
         guard !runningSessions.isEmpty else { return }
-        guard voiceState == .idle, !voiceTTSClient.isPlaying else { return }
+        guard voiceState == .idle, !isAnyTTSPlaying else { return }
 
         // Only narrate sessions that have substantively new activity since
         // the last time we spoke about them. No filler — "we're working"
@@ -13513,7 +14158,7 @@ final class CompanionManager: ObservableObject {
                 "instructionLength": instruction.count
             ]
         )
-        if interruptVoiceResponse && !voiceTTSClient.isPlaying && !openAIRealtimeSpeechClient.isPlaying && !deepgramVoiceAgentClient.isPlaying {
+        if interruptVoiceResponse && !isAnyTTSPlaying && !isOpenAIRealtimeSpeechPlaying && !isDeepgramVoiceAgentPlaying {
             interruptCurrentVoiceResponse()
         }
         ensureCursorOverlayVisibleForAgentTask()
@@ -13595,7 +14240,7 @@ final class CompanionManager: ObservableObject {
                     "executor": "agent_mode",
                     "executionMethod": "CodexAgentSession.submitPromptFromUI",
                     "controller": "CodexAgentSession",
-                    "model": agentSession.model,
+                    "model": agentSession.resolvedModel,
                     "sessionID": agentSession.id.uuidString,
                     "title": agentSession.title,
                     "instruction": instruction,
@@ -13613,7 +14258,7 @@ final class CompanionManager: ObservableObject {
                     "executor": "agent_mode",
                     "executionMethod": "createAndSelectNewCodexAgentSession",
                     "controller": "CompanionManager",
-                    "model": agentSession.model,
+                    "model": agentSession.resolvedModel,
                     "sessionID": agentSession.id.uuidString,
                     "title": agentSession.title,
                     "spawnChoreography": "cursor_to_dock_and_back",
@@ -13653,7 +14298,7 @@ final class CompanionManager: ObservableObject {
                 guard await self.waitForSystemAnnouncementSlot(sessionID: nil, maxWaitSeconds: 8.0) else { return }
                 await MainActor.run { self.voiceState = .processing }
                 do {
-                    try await voiceTTSClient.speakText(acknowledgement) {
+                    try await speakTextWithActiveTTS(acknowledgement) {
                         Task { @MainActor in self.voiceState = .responding }
                     }
                 } catch {
@@ -14347,7 +14992,7 @@ final class CompanionManager: ObservableObject {
     @MainActor
     private func waitForVoicePlaybackToIdle(maxWaitSeconds: TimeInterval = 8.0) async {
         let start = Date()
-        while voiceTTSClient.isPlaying || openAIRealtimeSpeechClient.isPlaying || deepgramVoiceAgentClient.isPlaying {
+        while isAnyTTSPlaying || isOpenAIRealtimeSpeechPlaying || isDeepgramVoiceAgentPlaying {
             if Task.isCancelled { return }
             if Date().timeIntervalSince(start) >= maxWaitSeconds { return }
             try? await Task.sleep(nanoseconds: 50_000_000)
@@ -14385,7 +15030,7 @@ final class CompanionManager: ObservableObject {
 
     @MainActor
     private var systemAnnouncementAudioWouldCollideWithVoiceInput: Bool {
-        if voiceTTSClient.isPlaying || openAIRealtimeSpeechClient.isPlaying || deepgramVoiceAgentClient.isPlaying { return true }
+        if isAnyTTSPlaying || isOpenAIRealtimeSpeechPlaying || isDeepgramVoiceAgentPlaying { return true }
         if buddyDictationManager.isDictationInProgress { return true }
         if isRealtimeBidirectionalVoiceCaptureActive { return true }
         switch voiceState {
@@ -14769,7 +15414,7 @@ final class CompanionManager: ObservableObject {
                 "source": "agent_text_followup",
                 "sessionID": session.id.uuidString,
                 "title": session.title,
-                "model": session.model
+                "model": session.resolvedModel
             ]
         )
         if isAdvancedModeEnabled {
@@ -14828,7 +15473,7 @@ final class CompanionManager: ObservableObject {
                 "source": source,
                 "sessionID": session.id.uuidString,
                 "title": session.title,
-                "model": session.model,
+                "model": session.resolvedModel,
                 "attachmentCount": standardizedURLs.count
             ]
         )
@@ -14932,7 +15577,7 @@ final class CompanionManager: ObservableObject {
                 "executor": "agent_mode",
                 "executionMethod": "CompanionManager.createAndLaunchCodexAgentSession",
                 "controller": "CompanionManager",
-                "model": session.model,
+                "model": session.resolvedModel,
                 "sessionID": session.id.uuidString,
                 "title": session.title,
                 "instruction": launchPrompt,
@@ -14955,7 +15600,7 @@ final class CompanionManager: ObservableObject {
                 "source": source,
                 "sessionID": session.id.uuidString,
                 "title": session.title,
-                "model": session.model
+                "model": session.resolvedModel
             ]
         )
         return session
@@ -15018,7 +15663,7 @@ final class CompanionManager: ObservableObject {
                 "source": "agent_hud_prompt",
                 "sessionID": codexAgentSession.id.uuidString,
                 "title": codexAgentSession.title,
-                "model": codexAgentSession.model
+                "model": codexAgentSession.resolvedModel
             ]
         )
     }
@@ -15170,10 +15815,11 @@ final class CompanionManager: ObservableObject {
         isRealtimeBidirectionalVoiceInputReady = false
         pendingRealtimeBidirectionalFinishSource = nil
         codexVoiceSession.cancelActiveTurn(reason: "voice_response_interrupted")
-        openAIRealtimeSpeechClient.cancelBidirectionalVoiceTurn()
+        _openAIRealtimeSpeechClient?.cancelBidirectionalVoiceTurn()
         voiceTTSClient.cancelBidirectionalVoiceTurn()
-        openAIRealtimeSpeechClient.stopPlayback()
-        deepgramVoiceAgentClient.stopPlayback()
+        stopSystemVoiceSpeech()
+        _openAIRealtimeSpeechClient?.stopPlayback()
+        _deepgramVoiceAgentClient?.stopPlayback()
         voiceTTSClient.stopPlayback()
         clearVoiceResponseCaptionAndInteractiveBubble()
         if !buddyDictationManager.isDictationInProgress {
@@ -15656,7 +16302,7 @@ final class CompanionManager: ObservableObject {
             let ttsStartedAt = Date()
             var didMarkAudioStarted = false
             do {
-                try await voiceTTSClient.speakText(text) {
+                try await speakTextWithActiveTTS(text) {
                     self.voiceState = .responding
                     guard let route, !didMarkAudioStarted else { return }
                     didMarkAudioStarted = true
@@ -16072,7 +16718,7 @@ final class CompanionManager: ObservableObject {
         - realtime audio input path: \(activeRealtimeInputPath)
         - selected computer-use backend: \(backend.rawValue) (\(backend.label))
         - selected computer-use model: \(computerUseModel.id) (\(computerUseModel.provider.rawValue), \(computerUseModel.label))
-        - background Agent Mode model: \(codexAgentSession.model)
+        - background Agent Mode model: \(codexAgentSession.resolvedModel)
         - keep spoken voice inference on the realtime model. for direct computer-control requests, including app-plus-action commands like "open Spotify and play a track", call OpenClicky's computer-use tool so the app can execute through the selected backend. do not route ordinary app control to Agent Mode just because it has more than one step. for deeper file, code, research, settings, logs, builds, installs, refactors, or long-running work, call the background-agent tool so Agent Mode can run on the full configured model, even when the user did not explicitly say "agent".
         - when background work has several parts, choose the agent shape deliberately: keep tightly coupled work in one background agent, but split into multiple background-agent calls when the user explicitly asks for multiple/separate/parallel agents or the request clearly contains independent workstreams that can run safely side by side.
         - temporary visual guidance is not computer-use and not Agent Mode. if the user asks OpenClicky to point, highlight, draw a rectangle, box an area, circle something, draw around something, scribble, trace, mark, or put a shape around visible screen content, do not say you'll get another system to do it and do not call a routing tool. let OpenClicky's screen-aware voice-response path handle it directly.

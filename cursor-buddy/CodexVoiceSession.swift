@@ -24,7 +24,21 @@ final class CodexVoiceSession {
     var model: String {
         didSet {
             guard oldValue != model else { return }
-            homeManager.model = model
+            homeManager.model = resolvedModel
+            stop()
+        }
+    }
+
+    var resolvedModel: String {
+        ClickyCodexBackend.resolvedModelID(for: model, workerBaseURL: homeManager.workerBaseURL)
+    }
+
+    func refreshProviderConfiguration(workerBaseURL: URL = ClickyCodexBackend.configuredWorkerBaseURL()) {
+        let previousModel = homeManager.model
+        let previousBaseURL = homeManager.workerBaseURL
+        homeManager.workerBaseURL = workerBaseURL
+        homeManager.model = resolvedModel
+        if previousModel != homeManager.model || previousBaseURL != workerBaseURL {
             stop()
         }
     }
@@ -222,7 +236,7 @@ final class CodexVoiceSession {
                 // non-interactive (no human to approve prompts), but the sandbox
                 // now bounds the blast radius.
                 "sandbox": "workspace-write",
-                "model": model,
+                "model": resolvedModel,
                 // Voice responses should prioritize first-token latency;
                 // Agent Mode keeps the user-selected reasoning effort.
                 "effort": "low",
@@ -269,7 +283,9 @@ final class CodexVoiceSession {
             return
         }
 
-        homeManager.model = model
+        homeManager.workerBaseURL = ClickyCodexBackend.configuredWorkerBaseURL()
+        let effectiveModel = resolvedModel
+        homeManager.model = effectiveModel
         let layout = try homeManager.prepare(bundle: .main)
         let executable = try CodexRuntimeLocator.codexExecutableURL(bundle: .main)
         try processManager.start(executableURL: executable, codexHome: layout.homeDirectory)
@@ -298,7 +314,7 @@ final class CodexVoiceSession {
         """
 
         let threadStart = try await processManager.sendRequest(method: "thread/start", params: [
-            "model": model,
+            "model": effectiveModel,
             "modelProvider": homeManager.modelProviderID,
             "cwd": workingDirectory.path,
             "approvalPolicy": "never",
@@ -542,7 +558,7 @@ final class CodexVoiceSession {
             "authMode": "local_codex_chatgpt_primary",
             "transport": "codex_app_server_stdio",
             "streamingMethod": "codex_app_server_agentMessage_delta",
-            "model": model,
+            "model": resolvedModel,
             "apiKeyFallback": AppBundleConfiguration.openAIAPIKey() != nil
         ]
         extra.forEach { fields[$0.key] = $0.value }
