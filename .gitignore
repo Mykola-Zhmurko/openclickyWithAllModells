@@ -30,3 +30,6 @@ worker/.env.local
 .mcp.json
 /.antigravitycli
 /cascade
+
+# Local work orders, not part of the app
+AUFTRAG-*.md
