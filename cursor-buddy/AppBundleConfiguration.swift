@@ -8,6 +8,22 @@
 import Foundation
 import Security
 
+nonisolated enum OpenClickyAnswerMode: String, CaseIterable, Identifiable {
+    case automatic
+    case textOnly
+    case voiceOnly
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .automatic: return "Automatic (match input)"
+        case .textOnly: return "Text only"
+        case .voiceOnly: return "Voice only"
+        }
+    }
+}
+
 nonisolated enum AppBundleConfiguration {
     static let userAnthropicAPIKeyDefaultsKey = "openClickyAnthropicAPIKey"
     static let userElevenLabsAPIKeyDefaultsKey = "openClickyElevenLabsAPIKey"
@@ -36,6 +52,8 @@ nonisolated enum AppBundleConfiguration {
     static let defaultLocalAudioTTSModelID = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
     static let defaultLocalAudioSTTModelID = "mlx-community/parakeet-tdt-0.6b-v3"
     static let userTTSProviderDefaultsKey = "openClickyTTSProvider"
+    static let defaultAnswerMode: OpenClickyAnswerMode = .automatic
+    static let userAnswerModeDefaultsKey = "openClickyAnswerMode"
     static let openClickyVoicePlaybackVolumeDefaultsKey = "openClickyVoicePlaybackVolume"
     static let defaultVoicePlaybackVolume = 0.45
     static let userSpeculativePreFireDefaultsKey = "openClickySpeculativePreFireEnabled"
@@ -466,6 +484,14 @@ nonisolated enum AppBundleConfiguration {
         let volume = defaults.double(forKey: openClickyVoicePlaybackVolumeDefaultsKey)
         guard volume.isFinite else { return defaultVoicePlaybackVolume }
         return min(max(volume, 0.0), 1.0)
+    }
+
+    static func answerMode() -> OpenClickyAnswerMode {
+        guard let rawValue = userDefaultsValue(forKey: userAnswerModeDefaultsKey),
+              let mode = OpenClickyAnswerMode(rawValue: rawValue) else {
+            return defaultAnswerMode
+        }
+        return mode
     }
 
     /// Deepgram TTS voice/model identifier. Defaults to Aura 2 Thalia

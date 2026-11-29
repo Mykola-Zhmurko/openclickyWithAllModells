@@ -186,10 +186,11 @@ extension CompanionManager {
                     userPromptForClaude = transcript
                 }
 
+                let shouldSpeak = self.shouldSpeakCurrentResponse
                 let hasVisualContext = !labeledImages.isEmpty
                 let selectedVoiceResponseModel = OpenClickyModelCatalog.voiceResponseModel(withID: self.selectedModel)
                 let bypassOpenAIRealtime = OpenClickyModelCatalog.isSpeechModelID(selectedVoiceResponseModel.id)
-                    && self.shouldBypassOpenAIRealtimeForLocalAudio
+                    && (self.shouldBypassOpenAIRealtimeForLocalAudio || !shouldSpeak)
                 let isRealtimeResponseModel = OpenClickyModelCatalog.isSpeechModelID(self.selectedModel) && !bypassOpenAIRealtime
                 let visualAnalysisModelID = ((isRealtimeResponseModel && hasVisualContext) || bypassOpenAIRealtime)
                     ? OpenClickyModelCatalog.voiceAnalysisModel(withID: self.selectedModel).id
@@ -286,7 +287,7 @@ extension CompanionManager {
                 // sound unnatural on short replies ("one moment. sounds
                 // good..."). Screen/visual turns still benefit from a
                 // neutral filler while capture + vision processing happens.
-                let shouldUseFiller = Self.shouldUsePreResponseFiller(
+                let shouldUseFiller = shouldSpeak && Self.shouldUsePreResponseFiller(
                     transcript: transcript,
                     screenContextNeeded: hasVisualContext,
                     modelProvider: OpenClickyModelCatalog.voiceResponseModel(withID: visualAnalysisModelID).provider,
@@ -347,8 +348,8 @@ extension CompanionManager {
                 }
 
                 // Open a sentence-pipelined TTS session BEFORE the LLM
-                // call starts (unless using local mlx-audio WAV playback or system voice).
-                let streamingTTSSession: StreamingTTSSession? = (useSystemVoiceTTS || useLocalMLXAudioTTS)
+                // call starts (unless speech is suppressed or using local mlx-audio WAV playback or system voice).
+                let streamingTTSSession: StreamingTTSSession? = (!shouldSpeak || useSystemVoiceTTS || useLocalMLXAudioTTS)
                     ? nil
                     : self.voiceTTSClient.beginStreamingResponse(onPlaybackStarted: markAudioStarted)
 
@@ -653,7 +654,10 @@ extension CompanionManager {
                 // tail with no sentence terminator) and wait for the
                 // last sentence to finish playing before marking the
                 // request done.
-                if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !shouldSpeak {
+                    streamingTTSSession?.cancel()
+                    self.voiceState = .idle
+                } else if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     // Sync the session's view of "what was spoken" to the
                     // final parsed text. If the parser stripped a POINT
                     // tag at the end, our streaming-time emit may have
@@ -766,11 +770,13 @@ extension CompanionManager {
                 )
                 completionFields["spokenTextLength"] = spokenText.count
                 completionFields["pointed"] = parseResult.coordinate != nil
-                let audioPlaybackState = Self.voiceResponseCompletionAudioPlaybackState(
-                    spokenText: spokenText,
-                    playbackFinished: true,
-                    audioStarted: didMarkAudioStarted
-                )
+                let audioPlaybackState = shouldSpeak
+                    ? Self.voiceResponseCompletionAudioPlaybackState(
+                        spokenText: spokenText,
+                        playbackFinished: true,
+                        audioStarted: didMarkAudioStarted
+                    )
+                    : "suppressed"
                 completionFields["audioPlaybackState"] = audioPlaybackState
                 if audioPlaybackState == "never_started" {
                     OpenClickyMessageLogStore.shared.append(
@@ -917,7 +923,8 @@ extension CompanionManager {
                 reason: "tutor_observation"
             )
 
-            if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if shouldSpeakCurrentResponse,
+               !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 try await speakTextWithActiveTTS(spokenText) {
                     self.voiceState = .responding
                 }
@@ -1423,7 +1430,20 @@ extension CompanionManager {
             "selection around", "shape around", "shapes around", "logo",
             "layout", "spacing", "padding", "margin", "margins", "green symbol",
             "green mark",
-            "click", "press", "select", "open this", "open that"
+            "click", "press", "select", "open this", "open that",
+            "meinen bildschirm", "den bildschirm", "auf dem bildschirm", "dieser bildschirm",
+            "diese seite", "dieses fenster", "diesem fenster", "dieses feld",
+            "dieses menü", "diesen knopf", "was siehst du", "siehst du",
+            "schau dir", "schau mal", "zeig mir wo", "wo finde ich",
+            "wo ist der", "wo ist die", "wo ist das", "markiere",
+            "umkreise", "rahmen um", "rechteck um", "pfeil auf",
+            "на экране", "мой экран", "этот экран", "это окно",
+            "это поле", "это меню", "эта кнопка", "где находится",
+            "где найти", "покажи где", "что ты видишь", "ты видишь",
+            "обведи", "выдели", "стрелку на",
+            "на екрані", "мій екран", "це вікно", "це поле",
+            "це меню", "ця кнопка", "де знаходиться", "де знайти",
+            "покажи де", "що ти бачиш", "ти бачиш", "обведи", "виділи"
         ]
         if explicitVisualPhrases.contains(where: { normalized.contains($0) || commandText.contains($0) }) {
             return true
@@ -1436,7 +1456,10 @@ extension CompanionManager {
             "layout", "spacing", "padding", "margin", "margins", "size", "sized",
             "highlight", "rectangle", "rectangles", "circle", "circles",
             "shape", "shapes", "box", "outline", "scribble", "scribbles", "trace",
-            "left", "right", "top", "bottom", "symbol", "green", "calibrate", "calibration"
+            "left", "right", "top", "bottom", "symbol", "green", "calibrate", "calibration",
+            "bildschirm", "fenster", "menü", "schaltfläche", "seite",
+            "экран", "окно", "меню", "кнопка", "страница",
+            "екран", "вікно", "сторінка"
         ]
         let tokens = commandText.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
         if tokens.contains(where: { visualTokens.contains($0) }) { return true }

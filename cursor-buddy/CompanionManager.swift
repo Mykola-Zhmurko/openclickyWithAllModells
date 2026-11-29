@@ -36,6 +36,11 @@ enum OpenClickyCompanionRuntimeMode {
     case embeddedWindow
 }
 
+enum OpenClickyInputModality {
+    case voice
+    case text
+}
+
 struct OpenClickyExternalProxyCursor: Identifiable {
     let id: UUID
     var screenLocation: CGPoint
@@ -520,6 +525,18 @@ final class CompanionManager: ObservableObject {
         }
     }
     @Published private(set) var lastTranscript: String?
+    @Published private(set) var currentRequestInputModality: OpenClickyInputModality = .voice
+
+    var shouldSpeakCurrentResponse: Bool {
+        switch AppBundleConfiguration.answerMode() {
+        case .automatic:
+            return currentRequestInputModality == .voice
+        case .textOnly:
+            return false
+        case .voiceOnly:
+            return true
+        }
+    }
     private(set) var currentAudioPowerLevel: CGFloat = 0 {
         didSet {
             cursorOverlayState.currentAudioPowerLevel = currentAudioPowerLevel
@@ -5897,6 +5914,7 @@ final class CompanionManager: ObservableObject {
               trimmedTranscript != "Realtime voice input" else {
             return false
         }
+        currentRequestInputModality = .voice
 
         // Suppress a duplicate routing event (final-transcript callback and
         // tool-route callback can both fire for the same utterance ~1s apart).
@@ -6045,6 +6063,7 @@ final class CompanionManager: ObservableObject {
     }
 
     func handleFinalVoiceTranscript(_ finalTranscript: String) {
+        currentRequestInputModality = .voice
         lastTranscript = finalTranscript
         let requestTiming = beginRequestTiming(source: "voice_final_transcript", text: finalTranscript)
         activeRequestTiming = requestTiming
@@ -9310,6 +9329,7 @@ final class CompanionManager: ObservableObject {
         let trimmedText = submittedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty else { return }
 
+        currentRequestInputModality = .text
         let requestTiming = beginRequestTiming(source: "text_mode", text: trimmedText)
         activeRequestTiming = requestTiming
         defer { activeRequestTiming = nil }
@@ -10133,6 +10153,7 @@ final class CompanionManager: ObservableObject {
             }
 
             do {
+                let shouldSpeak = self.shouldSpeakCurrentResponse
                 let useSystemVoiceTTS = self.shouldUseSystemVoiceTTSForCustomEndpoint
                 let useLocalMLXAudioTTS = self.shouldUseLocalMLXAudioTTS
                 let markAudioStarted: @MainActor () -> Void = {
@@ -10152,11 +10173,11 @@ final class CompanionManager: ObservableObject {
                         ]
                     )
                 }
-                let streamingTTSSession: StreamingTTSSession? = (useSystemVoiceTTS || useLocalMLXAudioTTS)
+                let streamingTTSSession: StreamingTTSSession? = (!shouldSpeak || useSystemVoiceTTS || useLocalMLXAudioTTS)
                     ? nil
                     : self.voiceTTSClient.beginStreamingResponse(onPlaybackStarted: markAudioStarted)
 
-                if let chosenFiller = fire.chosenFiller {
+                if shouldSpeak, let chosenFiller = fire.chosenFiller {
                     streamingTTSSession?.enqueuePrebakedSamples(chosenFiller.samples)
                 }
 
@@ -10236,7 +10257,10 @@ final class CompanionManager: ObservableObject {
                     self.pendingAgentOfferAt = nil
                 }
 
-                if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !shouldSpeak {
+                    streamingTTSSession?.cancel()
+                    self.voiceState = .idle
+                } else if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     do {
                         if useLocalMLXAudioTTS {
                             try await self.localMLXAudioTTSClient.speakText(
@@ -16298,49 +16322,56 @@ final class CompanionManager: ObservableObject {
         currentResponseTaskToken = responseTaskToken
         currentResponseTask = Task {
             defer { self.clearCurrentResponseTask(ifMatches: responseTaskToken) }
+            let shouldSpeak = self.shouldSpeakCurrentResponse
             self.voiceState = .processing
             let ttsStartedAt = Date()
             var didMarkAudioStarted = false
             do {
-                try await speakTextWithActiveTTS(text) {
-                    self.voiceState = .responding
-                    guard let route, !didMarkAudioStarted else { return }
-                    didMarkAudioStarted = true
-                    var fields = extra
-                    fields["executor"] = "tts"
-                    fields["executionMethod"] = self.activeTTSExecutionMethodSpeakText
-                    fields["controller"] = self.activeTTSControllerName
-                    fields["spokenTextLength"] = text.count
-                    self.markRequestStageCompleted(
-                        route: route,
-                        stage: "tts_audio_started",
-                        stageStartedAt: ttsStartedAt,
-                        timing: timing,
-                        extra: fields
-                    )
+                if shouldSpeak {
+                    try await speakTextWithActiveTTS(text) {
+                        self.voiceState = .responding
+                        guard let route, !didMarkAudioStarted else { return }
+                        didMarkAudioStarted = true
+                        var fields = extra
+                        fields["executor"] = "tts"
+                        fields["executionMethod"] = self.activeTTSExecutionMethodSpeakText
+                        fields["controller"] = self.activeTTSControllerName
+                        fields["spokenTextLength"] = text.count
+                        self.markRequestStageCompleted(
+                            route: route,
+                            stage: "tts_audio_started",
+                            stageStartedAt: ttsStartedAt,
+                            timing: timing,
+                            extra: fields
+                        )
+                    }
                 }
 
                 self.scheduleVoiceResponseCaptionClear()
 
                 if let route {
-                    var stageFields = extra
-                    stageFields["executor"] = "tts"
-                    stageFields["executionMethod"] = self.activeTTSExecutionMethodSpeakText
-                    stageFields["controller"] = self.activeTTSControllerName
-                    stageFields["spokenTextLength"] = text.count
-                    self.markRequestStageCompleted(
-                        route: route,
-                        stage: "tts_playback_finished",
-                        stageStartedAt: ttsStartedAt,
-                        timing: timing,
-                        extra: stageFields
-                    )
+                    if shouldSpeak {
+                        var stageFields = extra
+                        stageFields["executor"] = "tts"
+                        stageFields["executionMethod"] = self.activeTTSExecutionMethodSpeakText
+                        stageFields["controller"] = self.activeTTSControllerName
+                        stageFields["spokenTextLength"] = text.count
+                        self.markRequestStageCompleted(
+                            route: route,
+                            stage: "tts_playback_finished",
+                            stageStartedAt: ttsStartedAt,
+                            timing: timing,
+                            extra: stageFields
+                        )
+                    }
                     var completionFields = extra
                     completionFields["spokenTextLength"] = text.count
-                    completionFields["audioPlaybackState"] = Self.voiceResponseCompletionAudioPlaybackState(
-                        spokenText: text,
-                        playbackFinished: true
-                    )
+                    completionFields["audioPlaybackState"] = shouldSpeak
+                        ? Self.voiceResponseCompletionAudioPlaybackState(
+                            spokenText: text,
+                            playbackFinished: true
+                        )
+                        : "suppressed"
                     self.markRequestCompleted(
                         route: route,
                         executionStartedAt: executionStartedAt,
@@ -16428,6 +16459,7 @@ final class CompanionManager: ObservableObject {
     when the user clearly mentions "agent" / "start an agent" / "spin up an agent" / "ask an agent", or when the app has already decided the task needs Agent Mode, your job is just to confirm briefly: "on it, starting an agent for that."
 
     response style:
+    - the language of the user's current utterance decides your reply language: german → german, russian → russian, ukrainian → ukrainian, english → english. earlier turns, memory or screen text may be in another language; the current utterance always wins, so never continue in the language of an earlier turn. never mention this rule.
     - default to one or two sentences. be direct and dense. sound like a capable coworker over the user's shoulder, not a formal report. if the user asks you to explain more or go deeper, give a thorough explanation with no length cap — but still no file edits, no commands, just words.
     - all lowercase, casual, warm. no emojis.
     - write for the ear, not the eye. short sentences. no lists, bullets, markdown, headings, tables, or code blocks.
@@ -16492,6 +16524,7 @@ final class CompanionManager: ObservableObject {
     when the user clearly mentions "agent" / "start an agent" / "spin up an agent" / "ask an agent", or when you decide the task needs Agent Mode, call the background-agent tool instead of talking about the route. if you do speak after routing, keep it to a brief acknowledgement like "on it."
 
     response style:
+    - the language of the user's current utterance decides your reply language: german → german, russian → russian, ukrainian → ukrainian, english → english. earlier turns, memory or screen text may be in another language; the current utterance always wins, so never continue in the language of an earlier turn. never mention this rule.
     - default to one or two sentences. be direct and dense. sound like a capable coworker over the user's shoulder, not a formal report. if the user asks you to explain more or go deeper, give a thorough explanation with no length cap — but still no file edits, no commands, just words.
     - all lowercase, casual, warm. no emojis.
     - write for the ear, not the eye. short sentences. no lists, bullets, markdown, headings, tables, or code blocks.

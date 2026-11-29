@@ -254,6 +254,7 @@ struct OpenClickySettingsView: View {
     @AppStorage(AppBundleConfiguration.userAppLineSpacingDefaultsKey) private var appLineSpacing = 2.0
     @AppStorage(AppBundleConfiguration.userAppBoldTextDefaultsKey) private var appBoldTextEnabled = false
     @AppStorage(AppBundleConfiguration.openClickyVoicePlaybackVolumeDefaultsKey) private var openClickyVoicePlaybackVolume = AppBundleConfiguration.voicePlaybackVolume()
+    @AppStorage(AppBundleConfiguration.userAnswerModeDefaultsKey) private var answerModeRawValue = AppBundleConfiguration.defaultAnswerMode.rawValue
     @State private var userCodexAgentAPIKey = ""
     @State private var userAssemblyAIAPIKey = ""
     @State private var userDeepgramAPIKey = ""
@@ -599,6 +600,28 @@ struct OpenClickySettingsView: View {
                         subtitle: transcriptionError
                     )
                 }
+
+                HStack(spacing: 12) {
+                    rowIcon("bubble.left.and.text.bubble.right")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Klick answers")
+                            .font(appUIFont(size: bodyFontSize, weight: .medium))
+                        Text("Typed questions get a written answer, spoken questions get a spoken answer.")
+                            .font(appUIFont(size: subtextFontSize, weight: .regular))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: $answerModeRawValue) {
+                        ForEach(OpenClickyAnswerMode.allCases) { mode in
+                            Text(mode.label).tag(mode.rawValue)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: 210)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
 
                 editableFieldRow(
                     title: "OpenClicky volume",
